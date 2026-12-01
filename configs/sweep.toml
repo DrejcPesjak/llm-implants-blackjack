@@ -1,0 +1,10 @@
+# Grid for the house-rules sweep (python -m blackjack.sim.sweep).
+rounds = 4_000_000          # per table, per cell
+chunk = 500_000
+
+decks = [1, 2, 6]
+penetration = [0.5, 0.65, 0.75, 0.9]
+blackjack_payout = [1.5, 2.0]
+
+ladder_1_8 = [100, 200, 400, 800]
+ladder_1_16 = [100, 200, 400, 800, 1600]

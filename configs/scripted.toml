@@ -1,0 +1,23 @@
+# A table of scripted players only: useful for checking the engine and the UI without a model.
+name = "scripted"
+seed = 1
+rounds = 200
+
+[rules]
+decks = 6
+penetration = 0.75
+
+[[seat]]
+seat = 1
+kind = "basic"
+persona = "Granny Wren"
+
+[[seat]]
+seat = 2
+kind = "random"
+persona = "Dice Moreno"
+
+[[seat]]
+seat = 4
+kind = "basic"
+persona = "Big Sal"

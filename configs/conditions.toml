@@ -1,0 +1,47 @@
+# The three no-implant setups side by side at one table (same weights, batched),
+# with the scripted counter as the goal line. Bankrolls are large so nobody goes broke mid-measurement.
+name = "conditions"
+seed = 11
+rounds = 40
+
+[model]
+id = "Qwen/Qwen3-4B"
+quant = "4bit"
+max_think = 512
+max_answer = 12
+
+[rules]
+starting_bankroll = 1000000
+
+[[seat]]
+seat = 1
+kind = "llm"
+condition = "plain"
+context_span = "round"
+persona = "Quentin"
+
+[[seat]]
+seat = 2
+kind = "llm"
+condition = "plain"
+context_span = "shoe"
+persona = "Quentin II"
+
+[[seat]]
+seat = 3
+kind = "llm"
+condition = "coached"
+context_span = "shoe"
+persona = "Quentin III"
+
+[[seat]]
+seat = 4
+kind = "basic"
+persona = "Big Sal"
+
+[[seat]]
+seat = 5
+kind = "counter"
+sit_out = true
+deviations = true
+persona = "The Counter"
