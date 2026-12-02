@@ -65,7 +65,7 @@ function seek(round) {
   table.reset(); insp.reset(); insp.session = null;
   for (let k = 0; k < cut; k++) table.apply(events[k], false);
   table.flush();
-  for (let k = cut; k < events.length; k++) table.push(events[k]);
+  for (let k = cut; k < events.length; k++) { delete events[k]._pondered; table.push(events[k]); }
 }
 function toLive() { state.mode = 'live'; state.replay = null; table.reset(); insp.reset(); insp.session = null; $('runs').value = ''; connect(); setMode(); }
 async function refreshRuns() {

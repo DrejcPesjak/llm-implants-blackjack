@@ -22,6 +22,15 @@ from .rules import Rules
 from .run import apply_override
 from .session import ROOT, Session, load_config, new_log_dir
 
+class FreshFiles(StaticFiles):
+    """Static files that the browser must revalidate, so an edited script is never served stale."""
+
+    async def get_response(self, path, scope):
+        res = await super().get_response(path, scope)
+        res.headers["Cache-Control"] = "no-cache"
+        return res
+
+
 WEB = ROOT / "web"
 RUNS = ROOT / "runs"
 
@@ -225,7 +234,7 @@ def make_app(config: dict, log=True, autostart=False) -> FastAPI:
             sender.cancel()
             live.clients.pop(sock, None)
 
-    app.mount("/", StaticFiles(directory=WEB), name="web")
+    app.mount("/", FreshFiles(directory=WEB), name="web")
     return app
 
 

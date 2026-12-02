@@ -94,6 +94,16 @@ export function bubble(cx, cy, s, tailDx = 0) {
   text(s, x + 4, y + 3, C.ink);
 }
 
+// a thought: same box as a speech bubble, paler, with two loose dots instead of a tail
+export function cloud(cx, cy, s, tailDx = 0) {
+  let w = tw(s) + 8, x = Math.round(cx - w / 2); const y = Math.round(cy);
+  x = clamp(x, 2, W - w - 2); cx = x + w / 2;
+  B(x, y, w, 11, '#d9e2d2'); R(x - 1, y - 1, 1, 1, C.felt); R(x + w, y - 1, 1, 1, C.felt); R(x - 1, y + 11, 1, 1, C.felt); R(x + w, y + 11, 1, 1, C.felt);
+  const tx = Math.round(clamp(cx + tailDx, x + 3, x + w - 6)), dir = Math.sign(tailDx) || 1;
+  B(tx, y + 13, 3, 2, '#d9e2d2'); B(tx + dir * 3, y + 17, 2, 1, '#d9e2d2');
+  text(s, x + 4, y + 3, '#3d4a44');
+}
+
 export function tag(cx, y, s, bg, fg) {
   const w = tw(s) + 4; B(Math.round(cx - w / 2), y, w, 7, bg); textC(s, cx, y + 1, fg);
 }

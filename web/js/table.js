@@ -1,6 +1,6 @@
 // The table view: a state built from engine events, an event player that turns each event into motion, and the renderer.
 // Events come from the websocket (live) or from a saved log (replay); this module does not care which.
-import { W, H, SCALE, C, R, B, text, textC, tw, card, chips, chipList, plate, bubble, tag, room, vignette, useContext, clamp, lerp, EASE, CH } from './draw.js';
+import { W, H, SCALE, C, R, B, text, textC, tw, card, chips, chipList, plate, bubble, cloud, tag, room, vignette, useContext, clamp, lerp, EASE, CH } from './draw.js';
 import { castSeats, dealer as drawDealer, stool, KIND_TAG } from './cast.js';
 
 const seatPos = [[37, 147], [83, 190], [150, 203], [217, 190], [263, 147]];
@@ -62,6 +62,7 @@ export class TableView {
     this.runTweens();
     while (this.queue.length && this.clock >= this.busyUntil) {
       if (this.stepping === 'done') { this.stepping = false; return; }
+      if (this.ponder(this.queue[0])) { this.busyUntil = this.clock + 1.3; continue; }
       const dur = this.apply(this.queue.shift(), true);
       this.busyUntil = this.clock + dur;
       if (this.stepping && dur > 0) this.stepping = 'done';
@@ -69,6 +70,20 @@ export class TableView {
     if (this.stepping === 'done' && this.clock >= this.busyUntil) this.stepping = false;
   }
   step() { if (this.paused && this.queue.length) this.stepping = true; }
+
+  // In a replay the answer is already known. Show the seat thinking (with the end of its real thought) for a beat first.
+  // Bets asked together think together. Returns true if a pause was started.
+  ponder(ev) {
+    if (!ev.llm || !ev.llm.thinking || ev._pondered) return false;
+    const seat = this.seats[ev.seat]; if (!seat || seat.thinking) return false;
+    for (const e of this.queue) {
+      if (e.t !== ev.t || !e.llm || e.round !== ev.round) break;
+      e._pondered = true;
+      const s = this.seats[e.seat]; if (s) { s.thinking = true; s.thought = e.llm.thinking || ''; s.active = e.t === 'decision' ? e.hand : null; }
+      if (ev.t === 'decision') break;
+    }
+    return true;
+  }
 
   tween(obj, to, dur, ease = 'out', delay = 0) {
     if (!this.anim) { Object.assign(obj, to); return; }
@@ -167,7 +182,7 @@ export class TableView {
         return .25;
       }
       case 'bet': {
-        seat.thinking = false; seat.sat = ev.amount === 0;
+        seat.thinking = false; seat.thought = ''; seat.sat = ev.amount === 0;
         if (!ev.amount) { if (this.anim) this.float('SITS OUT', seatPos[seat.n - 1][0], seatPos[seat.n - 1][1] - 44, C.cream); return .12; }
         const [sx, sy] = seatPos[seat.n - 1];
         seat.hands = [{ cards: [], bet: ev.amount, stacks: [{ x: sx, y: sy - 16, list: chipList(ev.amount), amount: ev.amount }], end: null, outcome: null }];
@@ -194,7 +209,7 @@ export class TableView {
         return .4;
       }
       case 'insurance': {
-        seat.thinking = false;
+        seat.thinking = false; seat.thought = '';
         if (!ev.taken) return .08;
         seat.ins = seat.hands[0].bet / 2; seat.bankroll -= seat.ins;
         this.say(seat, 'INSURANCE.'); this.snd('chip');
@@ -205,7 +220,7 @@ export class TableView {
         return .8;
       }
       case 'decision': {
-        seat.thinking = false; const h = seat.hands[ev.hand]; if (!h) return 0;
+        seat.thinking = false; seat.thought = ''; const h = seat.hands[ev.hand]; if (!h) return 0;
         this.say(seat, ev.choice + '.', 1.2); this.snd(ev.choice === 'stand' ? 'knock' : ev.choice === 'hit' ? 'tap' : 'chip');
         if (ev.choice === 'double') {
           const [sx, sy] = seatPos[seat.n - 1];
@@ -289,6 +304,7 @@ export class TableView {
         if (this.hooks.onAsk) this.hooks.onAsk(ev);
         return 0;
       }
+      case 'thought_delta': { if (seat && ev.phase === 'thinking') seat.thought = ((seat.thought || '') + ev.text).slice(-80); return 0; }
       case 'session_end': { this.ended = true; return 0; }
       default: return 0;
     }
@@ -375,7 +391,9 @@ export class TableView {
     }
     for (const n of this.order) {
       const s = this.seats[n], [x, y] = seatPos[n - 1];
-      if (s.bubble && t < s.bubble.until) { const side = n <= 3 ? 1 : -1; bubble(x + side * 36, y - 40, s.bubble.text, -side * 12); }
+      const side = n <= 3 ? 1 : -1;
+      if (s.thinking && s.thought) { const words = s.thought.replace(/\s+/g, ' ').trim().toUpperCase().replace(/[^A-Z0-9 .,!?'$+:=()\/%-]/g, ''); cloud(x + (n === 3 ? 28 : side * 40), y - (n === 3 ? 53 : 42), words.slice(-22).replace(/^\S*\s/, '') + (f % 6 < 3 ? '.' : ' '), n === 3 ? -20 : -side * 14); }
+      else if (s.bubble && t < s.bubble.until) bubble(x + (n === 3 ? 18 : side * 36), y - (n === 3 ? 52 : 40), s.bubble.text, n === 3 ? -18 : -side * 12);
     }
     this.floaters = this.floaters.filter(fl => t < fl.t0 + fl.dur);
     for (const fl of this.floaters) { const k = (t - fl.t0) / fl.dur, w = tw(fl.text) + 4, y = fl.y - Math.round(k * 9); B(Math.round(fl.x - w / 2), y, w, 7, C.ink); textC(fl.text, fl.x, y + 1, fl.color); }

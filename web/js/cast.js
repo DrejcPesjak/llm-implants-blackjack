@@ -117,8 +117,8 @@ export function dealer(x, y, f, reach, peek) {
   R(x - 3, y - 11, 2, 3, C.red); R(x + 1, y - 11, 2, 3, C.red);
   B(x - 6, y - 27, 12, 15, C.skin1);
   R(x - 6, y - 27, 12, 3, C.brown); B(x - 8, y - 24, 16, 2, C.glass);
-  const look = reach > .3 ? 1 : 0, down = peek ? 1 : 0;
-  R(x - 4, y - 20 + down, 3, 1, C.ink); R(x + 1, y - 20 + down, 3, 1, C.ink); R(x - 3 + look, y - 19 + down, 1, 1, C.ink); R(x + 2 + look, y - 19 + down, 1, 1, C.ink);
+  const look = reach > .3 ? 1 : 0, down = peek ? 1 : 0, blink = f % 46 < 2 && !reach;
+  R(x - 4, y - 20 + down, 3, 1, C.ink); R(x + 1, y - 20 + down, 3, 1, C.ink); if (!blink) { R(x - 3 + look, y - 19 + down, 1, 1, C.ink); R(x + 2 + look, y - 19 + down, 1, 1, C.ink); }
   R(x - 2, y - 15, 4, 1, C.ink);
   const hx = lerp(x + 14, x + 44, reach), hy = lerp(y - 2, y - 4, reach);
   if (reach > 0) for (const pass of [0, 1]) for (let i = 0; i <= 16; i++) { const k = i / 16, ax = lerp(x + 11, hx, k) - 1, ay = lerp(y - 8, hy, k) - 1 - Math.sin(k * Math.PI) * 3 * reach; pass ? R(ax, ay, 4, 4, C.cream) : R(ax - 1, ay - 1, 6, 6, C.ink); }
