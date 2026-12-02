@@ -554,6 +554,7 @@ FastAPI + uvicorn, one process that also holds the model.
 - Controls: pause, 1x / 2x / 4x / MAX (no animation), STEP (one event, while paused), sound on/off, NEW TABLE (setup screen), REPLAY (any saved run, with a scrubber by round). Keys: space, `.`, `m`; for the human seat `h s d p`, `y n`, and `1`-`6` for bets.
 - URL parameters: `?run=<session>&round=N` opens a replay, `&seat=N` opens the Inspector on a seat, `&speed=2|4|max`.
 - Inspector: per seat, every decision can be paged through; for an LLM seat it shows the prompt (system prompt and earlier messages folded), the thinking (streamed while live), the raw answer and what it was parsed to, cut-off / retry / fault marks, tokens and seconds, the bet-vs-true-count chart with its correlation, and the empty implant slot. The hidden count strip is always visible at the bottom.
+- While an LLM seat thinks, the end of its thought is shown in a cloud next to its character (live from the stream; in a replay from the logged thought, for a beat before the answer). Several thinking seats take turns.
 - Not built: the dealer has one fixed look; table talk is shown as a bubble but was only tried with the tiny test model; sound was checked for errors but never listened to (built in a headless browser).
 
 ### 12.1 Style test (done: pixel saloon chosen)
@@ -618,7 +619,7 @@ Each step ends with something run and looked at. Do not start a step before the 
 5. **LLM runner and LLM player.** Section 9. Tests with tiny-gpt2 on CPU for the loop mechanics (batching with different lengths, finish handling, the seam test with the test-double implant: read, force, add). Then with Qwen3-4B: thinking is produced and closed, answers parse, budget cut-off works, a 50-round session with one plain round-span LLM seat completes; report fault rate and measured seconds per decision. The count-reconstruction test from 9.3 passes. Run one shoe each of plain/shoe-span and coached/shoe-span and print metrics.
 6. **Server + table UI.** Done. Sections 11, 12.2-12.4, in the chosen style. Check by driving it in a browser and looking: a live game with scripted seats; a live game with the LLM seat; a human seat playing a round including a split and insurance; replay of a saved run with scrubbing; all speeds; sound on and muted.
 7. **Inspector.** Done. Check: prompt, streaming thinking, answer, faults, ground-truth strip and bet-vs-count chart are correct against the log for a known session; empty implant slot present.
-8. **Wrap-up.** README with how to run headless, live and replay; update `CONTEXT.md` if new terms appeared.
+8. **Wrap-up.** Done (README, `RESULTS.md`, glossary). README with how to run headless, live and replay; update `CONTEXT.md` if new terms appeared.
 
 ---
 

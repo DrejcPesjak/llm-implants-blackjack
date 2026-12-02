@@ -2,6 +2,8 @@
 
 A blackjack table where language models, scripted bots and a human can sit together. It is the test bed for a later experiment: a small hand-built **implant** that reads a model's residual stream and lets it count cards. Stage 1 (this code) is the table only; the implant has a seam but no implementation. The table is drawn as a pixel-art saloon with an Inspector beside it that shows what each player sees, thinks and answers.
 
+![The table: three LLM seats, a basic-strategy player and the reference counter; the Inspector shows the coached seat](docs/table.png)
+
 - `PLAN.md`: the full stage-1 plan and what has been built.
 - `CONTEXT.md`: glossary of the project's terms.
 - `RESULTS.md`: measured numbers from the runs so far.
