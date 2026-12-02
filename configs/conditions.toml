@@ -7,7 +7,7 @@ rounds = 40
 [model]
 id = "Qwen/Qwen3-4B"
 quant = "4bit"
-max_think = 512
+max_think = 1024
 max_answer = 12
 
 [rules]

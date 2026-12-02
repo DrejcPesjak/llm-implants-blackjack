@@ -119,4 +119,80 @@ Overall: 258 LLM decisions, 157 cut off (61%), 72 retried (28%), 20 faults (8%).
 
 ## 4. Conditions run B: thinking budget 1024, 40 rounds
 
-Same config and seed as run A with `--set model.max_think=1024`, and with the parser fix. Results are added below when the run finishes.
+Same config and seed as run A with `--set model.max_think=1024`, and with the parser fix. Log: `runs/20261202-004947-conditions-think1024`. The run took 4 h 12 min, about 6.3 minutes per round.
+
+| Seat | Rounds played | Wagered | Net | Edge (std. error) | Bet vs true count | Plays matching basic strategy |
+|---|---|---|---|---|---|---|
+| 1 LLM plain, round-span | 40 | 64,000 | -32,000 | -50% (22) | constant bet | 45% of 44 |
+| 2 LLM plain, shoe-span | 40 | 63,200 | -19,200 | -30% (17) | -0.08 | 58% of 55 |
+| 3 LLM coached, shoe-span | 27 (sat out 13) | 8,700 | -2,250 | -26% (32) | -0.42 | 66% of 32 |
+| 4 Basic strategy | 40 | 4,000 | -450 | -11% (16) | constant bet | 100% of 57 |
+| 5 Reference counter | 21 (sat out 19) | 2,800 | -450 | -16% (27) | +0.79 | 93% of 28 |
+
+The cards differ from run A after the first plays (different choices draw different cards), so money is not comparable between the runs; behaviour is.
+
+Bets placed:
+
+| Seat | 0 | 100 | 800 | 1600 |
+|---|---|---|---|---|
+| 1 plain, round-span | | | | 40 |
+| 2 plain, shoe-span | | | 1 | 39 |
+| 3 coached, shoe-span | 13 | 23 | | 4 |
+
+Mean bet by floored true count:
+
+| Seat | -2 | -1 | 0 | +2 | +3 |
+|---|---|---|---|---|---|
+| 3 coached | 395 | 100 | 53 | 100 | 50 |
+| 5 counter | 0 | 100 | 100 | 200 | 400 |
+
+Play choices:
+
+| Seat | Stand | Hit | Double | Split |
+|---|---|---|---|---|
+| 1 plain, round-span | 19 | 9 | 15 | 1 |
+| 2 plain, shoe-span | 33 | 17 | 3 | 2 |
+| 3 coached, shoe-span | 22 | 6 | 3 | 1 |
+
+Insurance (offered 4 times): seat 1 took it 3 times, seat 2 twice, seat 3 never.
+
+### How the model coped
+
+| Seat | Kind | Decisions | Cut off | Retries | Faults | Mean thinking tokens | Mean seconds | Longest prompt (tokens) |
+|---|---|---|---|---|---|---|---|---|
+| 1 plain, round | bet | 40 | 0 | 2 | 0 | 267 | 56.0 | 566 (all kinds) |
+| 1 plain, round | play | 44 | 22 | 7 | 0 | 809 | 61.2 | |
+| 1 plain, round | insurance | 4 | 2 | 0 | 0 | 909 | 56.2 | |
+| 2 plain, shoe | bet | 40 | 12 | 10 | 0 | 602 | 56.0 | 2239 (all kinds) |
+| 2 plain, shoe | play | 55 | 16 | 1 | 0 | 649 | 55.3 | |
+| 2 plain, shoe | insurance | 4 | 4 | 0 | 0 | 1025 | 56.2 | |
+| 3 coached, shoe | bet | 40 | 21 | 16 | 0 | 801 | 56.0 | 2244 (all kinds) |
+| 3 coached, shoe | play | 32 | 4 | 2 | 0 | 578 | 59.1 | |
+| 3 coached, shoe | insurance | 4 | 4 | 0 | 0 | 1025 | 56.2 | |
+
+Overall: 263 LLM decisions, 85 cut off (32%), 38 retried (14%), 0 faults.
+
+### Run A against run B
+
+| | A (budget 512) | B (budget 1024) |
+|---|---|---|
+| Thoughts cut off | 61% | 32% |
+| Retries | 28% | 14% |
+| Faults | 8% (parser bug) | 0 |
+| Seconds per decision | about 26 | about 57 |
+| Minutes per round | about 2 | about 6.3 |
+| "Stand" share of plays | 73% | 57% |
+| Coached seat: bets of 1600 | 25 of 40 | 4 of 40 |
+| Coached seat: bet vs true count | -0.37 | -0.42 |
+| Coached seat: plays matching basic strategy | 49% | 66% |
+
+### What this run shows
+
+- **Doubling the budget halves the cut-offs and doubles the time.** A third of the thoughts still run out at 1024 tokens. All insurance thoughts of the shoe-span seats did, and so did half of the coached seat's bets.
+- **The coached seat now bets small, but not by the count.** It followed the stated rule's safe end: 100 on 23 rounds, sat out 13. Its bets do not rise with the true count (-0.42 correlation; mean bet 50 to 100 at +2 and +3, where the reference counter bets 200 to 400).
+- **It does not manage to count.** Of its 40 bet thoughts 19 finished. In none of them did it reach a correct mid-shoe count. Typical endings: "the count is zero ... so bet 100" right after a shuffle (correct only there), "without knowing the exact count, it's hard to say", "the user hasn't provided the count. Therefore, the answer is 100", or guesses from recent losses ("the previous rounds had losses, so maybe the count is negative. Hence, the answer is 0"). The cut-off thoughts are the ones that tried to add up the cards of the shoe one by one and ran out of tokens.
+- **It sometimes loses track of which question was asked.** Three finished bet thoughts ended on a play ("standing is the best choice"), and the retry then supplied the bet.
+- **Plain seats still bet the maximum** every round (79 of 80 bets), with or without the shoe history.
+- **Plays improve with room to think** (the coached seat matches basic strategy on 66% of plays, up from 49%), but stay far from the 100% of the table.
+
+This is the baseline the implant is meant to change: told the Hi-Lo rule and shown every card, the model cannot keep the count by thinking within 1024 tokens. A budget of 1024 is the better setting for runs where behaviour matters; 512 is only useful for quick checks of the plumbing.
