@@ -37,6 +37,7 @@ class Session:
             raise ValueError("config has no [[seat]] entries")
         batch = [s["seat"] for s in seats_cfg if s["kind"] == "llm"] if config.get("batch_plays", True) else []
         self.table = Table(self.rules, [s["seat"] for s in seats_cfg], seed=self.seed, emit=self._emit,
+                           stacked=config.get("stacked"),   # a fixed card order, for tests and demos
                            batch_first_play=batch if len(batch) > 1 else ())
         self.players = {}
         for s in seats_cfg:
@@ -90,8 +91,17 @@ class Session:
             else:
                 singles.append(k)
 
+        slow = [r for r in reqs if self.players[r.seat].kind in ("llm", "human")]
+        if slow and self.listeners:
+            self.live({"t": "asking", "round": self.table.round, "seats": [
+                {"seat": r.seat, "player": self.players[r.seat].kind, "kind": r.kind, "legal": list(r.legal),
+                 "hand": r.hand_index, "cards": list(r.hand.cards) if r.hand else None} for r in slow]})
+
         async def one(k):
-            out[k] = await self.players[reqs[k].seat].adecide(reqs[k])
+            p = self.players[reqs[k].seat]
+            out[k] = await p.adecide(reqs[k])
+            if p.kind != "human":
+                p.last_meta = p.explain(reqs[k], out[k])
 
         async def many(group, ks):
             for k, ch in zip(ks, await group.adecide_many([reqs[k] for k in ks])):

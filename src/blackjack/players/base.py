@@ -27,6 +27,10 @@ class Player:
     async def adecide(self, req) -> str:
         return self.decide(req)
 
+    def explain(self, req, choice: str) -> dict:
+        """Why this choice, for the Inspector (only asked for in logged / live sessions)."""
+        return {}
+
     def on_event(self, event: dict) -> None:
         """Every public table event (only called in logged / live sessions)."""
 

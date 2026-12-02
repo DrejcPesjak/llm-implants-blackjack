@@ -29,7 +29,7 @@ allow_sit_out = true         # a bet of 0 is allowed
 starting_bankroll = 10000
 
 # Who sits where. Seats are 1-5; delete a block to leave that seat empty, add one to fill it.
-# kind: "llm" | "basic" | "random" | "counter" (the scripted Hi-Lo counter)
+# kind: "llm" | "basic" | "random" | "counter" (the scripted Hi-Lo counter) | "human" (needs blackjack.serve)
 # llm seats also take: condition = "plain" | "coached", context_span = "round" | "shoe",
 #                      thinking = true | false, talk = true | false
 [[seat]]

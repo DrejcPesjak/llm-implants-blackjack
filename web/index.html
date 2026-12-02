@@ -1,0 +1,143 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Blackjack saloon</title>
+<style>
+  :root { --bg:#160d0a; --amber:#ffb52e; --dim:#a8742a; --line:#6b3f22; --cream:#f4e6c2; --red:#d2433a; --green:#58c26a; --fs:clamp(11px, 1.5vh, 17px); }
+  * { box-sizing:border-box; }
+  html, body { margin:0; height:100%; background:#0b0605; overflow:hidden; }
+  body { font-family:"DejaVu Sans Mono","Liberation Mono",Menlo,Consolas,monospace; color:var(--amber); font-size:var(--fs); line-height:1.4; }
+  #stage { display:flex; height:100vh; justify-content:center; background:var(--bg); }
+  #left { position:relative; flex:0 0 auto; width:min(125vh, 68vw); aspect-ratio:5/4; align-self:center; }
+  #table { width:100%; height:100%; display:block; cursor:pointer; }
+  #side { flex:1 1 0; min-width:0; max-width:110vh; height:100vh; display:flex; flex-direction:column; border-left:.6vh solid var(--line); }
+  #bar { padding:1.2vh 1.4vh .9vh; border-bottom:.3vh solid var(--line); display:flex; flex-direction:column; gap:.8vh; }
+  #bar .row { display:flex; gap:.6vh; flex-wrap:wrap; align-items:center; }
+  #bar h1 { font-size:1.35em; margin:0; letter-spacing:.3em; color:var(--cream); flex:1; white-space:nowrap; }
+  #mode { color:var(--dim); font-size:.9em; letter-spacing:.1em; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; max-width:100%; }
+  button, select, input { font:inherit; color:var(--cream); background:var(--bg); border:.3vh solid var(--line); padding:.25vh .9vh; }
+  button { cursor:pointer; font-weight:bold; letter-spacing:.08em; box-shadow:.35vh .35vh 0 #000; }
+  button:hover:not(:disabled) { border-color:var(--amber); color:var(--amber); }
+  button:active:not(:disabled) { transform:translate(.2vh,.2vh); box-shadow:.15vh .15vh 0 #000; }
+  button.on { background:var(--amber); color:var(--bg); border-color:var(--amber); }
+  button:disabled { opacity:.35; cursor:default; }
+  select { max-width:24vh; }
+  #scrub { display:none; gap:1vh; align-items:center; }
+  #scrub input { flex:1; padding:0; accent-color:var(--amber); }
+  #insp { flex:1; overflow-y:auto; padding:1.2vh 1.4vh 1.4vh; display:flex; flex-direction:column; gap:1.1vh; scrollbar-color:var(--line) var(--bg); }
+  .tabs { display:flex; gap:.5vh; flex-wrap:wrap; }
+  .tabs button { font-size:.85em; padding:.15vh .7vh; box-shadow:none; }
+  .who { display:flex; gap:.6vh; flex-wrap:wrap; }
+  .tag { border:.3vh solid var(--line); padding:0 .8vh; font-weight:bold; font-size:.9em; color:var(--cream); white-space:nowrap; }
+  .tag.hot { background:var(--amber); color:var(--bg); border-color:var(--amber); }
+  .tag.bad { border-color:var(--red); color:var(--red); }
+  .nav { display:flex; gap:.6vh; align-items:center; color:var(--dim); font-size:.9em; }
+  .nav span { flex:1; text-align:center; }
+  .nav button { box-shadow:none; padding:0 .8vh; }
+  .livedot { color:var(--bg); background:var(--amber); padding:0 .5vh; font-weight:bold; }
+  .sec { border:.3vh solid var(--line); padding:.8vh 1vh; box-shadow:.5vh .5vh 0 #000; }
+  .sec h2 { font-size:.82em; margin:0 0 .5vh; letter-spacing:.22em; text-transform:uppercase; color:var(--dim); }
+  .sec pre { margin:0; white-space:pre-wrap; word-break:break-word; font:inherit; }
+  .sec pre.assistant { color:var(--cream); margin:.2vh 0 .8vh; }
+  .sec pre.assistant::before { content:"> "; color:var(--dim); }
+  .sec details { margin-bottom:.6vh; color:var(--dim); }
+  .sec summary { cursor:pointer; }
+  .sec details pre { border-left:.3vh solid var(--line); padding-left:.8vh; margin-top:.4vh; }
+  .sees > pre { max-height:24vh; overflow-y:auto; }
+  .thinks .scroll { height:19vh; overflow-y:auto; scrollbar-color:var(--line) var(--bg); }
+  .thinks pre { display:inline; }
+  .ans { font-size:1.8em; font-weight:bold; min-height:1.4em; color:var(--cream); text-transform:uppercase; letter-spacing:.12em; }
+  .meta { color:var(--dim); font-size:.9em; }
+  .meta q { color:var(--amber); }
+  .implant { border-style:dashed; color:var(--dim); box-shadow:none; }
+  .dim { color:var(--dim); }
+  .big { color:var(--cream); text-transform:uppercase; }
+  .truth { font-size:.9em; border-top:.3vh dashed var(--line); padding:.8vh 1.4vh 1vh; color:var(--dim); }
+  .truth b { background:var(--amber); color:var(--bg); padding:0 .6vh; }
+  .caret { display:inline-block; width:.9vh; height:1.6vh; background:var(--amber); vertical-align:-.2vh; animation:blink 1s steps(2) infinite; }
+  @keyframes blink { 50% { opacity:0; } }
+  #chart { width:100%; image-rendering:pixelated; display:block; }
+  table.ov { width:100%; border-collapse:collapse; }
+  table.ov th { text-align:left; color:var(--dim); font-weight:normal; font-size:.85em; }
+  table.ov td { padding:.4vh .4vh; border-top:.2vh solid var(--line); vertical-align:top; color:var(--cream); }
+  table.ov tr[data-act] { cursor:pointer; }
+  table.ov tr[data-act]:hover td { color:var(--amber); }
+  .pos { color:var(--green) !important; } .neg { color:var(--red) !important; }
+  #human { position:absolute; left:0; right:0; bottom:1.2%; display:none; justify-content:center; align-items:center; gap:1vh; flex-wrap:wrap; pointer-events:none; }
+  #human span { background:var(--bg); color:var(--cream); padding:.3vh 1vh; border:.3vh solid var(--amber); font-weight:bold; }
+  #human button { pointer-events:auto; font-size:1.25em; padding:.6vh 1.6vh; background:var(--cream); color:var(--bg); border-color:#000; text-transform:uppercase; }
+  #human button:hover { background:var(--amber); color:var(--bg); }
+  #human button small { opacity:.55; font-size:.6em; margin-left:.5vh; }
+  #toast { position:absolute; left:2%; top:2%; right:2%; display:none; background:var(--red); color:#fff; padding:1vh 1.4vh; font-weight:bold; border:.3vh solid #000; white-space:pre-wrap; }
+  #setup { position:fixed; inset:0; background:rgba(8,4,3,.82); display:none; align-items:center; justify-content:center; z-index:5; }
+  #setup .box { background:var(--bg); border:.5vh solid var(--line); box-shadow:1vh 1vh 0 #000; padding:2.2vh 2.6vh; width:min(120vh, 94vw); max-height:94vh; overflow-y:auto; }
+  #setup h1 { margin:0 0 1.4vh; color:var(--cream); letter-spacing:.3em; font-size:1.5em; }
+  #setup h2 { font-size:.85em; letter-spacing:.22em; color:var(--dim); margin:1.6vh 0 .6vh; }
+  #seats { display:grid; grid-template-columns:repeat(5, 1fr); gap:1vh; }
+  .seatbox { border:.3vh solid var(--line); padding:.8vh; display:flex; flex-direction:column; gap:.6vh; min-width:0; }
+  .seatbox b { color:var(--cream); }
+  .seatbox select, .seatbox input[type=text] { width:100%; max-width:none; }
+  .seatbox label { color:var(--dim); font-size:.9em; display:flex; gap:.5vh; align-items:center; }
+  .seatbox .llm { display:none; flex-direction:column; gap:.6vh; }
+  .seatbox.is-llm .llm { display:flex; }
+  .seatbox.is-empty input[type=text] { visibility:hidden; }
+  #rules { display:flex; flex-wrap:wrap; gap:1vh 2vh; align-items:center; }
+  #rules label { color:var(--dim); display:flex; gap:.6vh; align-items:center; }
+  #rules input[type=number] { width:11vh; } #rules input[type=text] { width:30vh; }
+  #setup .foot { display:flex; gap:1vh; margin-top:2vh; align-items:center; }
+  #setup .foot .msg { flex:1; color:var(--red); }
+  #go { font-size:1.2em; padding:.6vh 2.4vh; }
+  input[type=checkbox] { accent-color:var(--amber); width:1.8vh; height:1.8vh; }
+</style>
+</head>
+<body>
+<div id="stage">
+  <div id="left">
+    <canvas id="table"></canvas>
+    <div id="human"></div>
+    <div id="toast"></div>
+  </div>
+  <aside id="side">
+    <div id="bar">
+      <div class="row"><h1>INSPECTOR</h1><span id="mode"></span></div>
+      <div class="row">
+        <button id="play" title="space">PAUSE</button>
+        <button data-speed="1" class="on">1x</button><button data-speed="2">2x</button><button data-speed="4">4x</button><button data-speed="max" title="no animation">MAX</button>
+        <button id="step" title="one event at a time (.)" disabled>STEP</button>
+        <button id="mute" title="m">SOUND</button>
+      </div>
+      <div class="row">
+        <button id="openSetup">NEW TABLE</button>
+        <select id="runs" title="replay a saved session"><option value="">REPLAY...</option></select>
+        <button id="toLive" style="display:none">BACK TO LIVE</button>
+      </div>
+      <div class="row" id="scrub"><span id="scrubLabel"></span><input type="range" id="scrubRange" min="1" max="1" value="1"></div>
+    </div>
+    <div id="insp"></div>
+    <div class="truth">hidden from players: <span id="truth"></span></div>
+  </aside>
+</div>
+<div id="setup"><div class="box">
+  <h1>NEW TABLE</h1>
+  <div class="row"><label class="dim">start from <select id="preset"></select></label></div>
+  <h2>WHO SITS WHERE</h2>
+  <div id="seats"></div>
+  <h2>HOUSE RULES</h2>
+  <div id="rules">
+    <label>decks <input type="number" id="r_decks" min="1" max="8"></label>
+    <label>dealt before shuffle % <input type="number" id="r_pen" min="30" max="95" step="5"></label>
+    <label>blackjack pays <select id="r_pay"><option value="1.5">3 to 2</option><option value="2">2 to 1</option><option value="1.2">6 to 5</option></select></label>
+    <label><input type="checkbox" id="r_h17"> dealer hits soft 17</label>
+    <label>bets <input type="text" id="r_ladder"></label>
+    <label><input type="checkbox" id="r_sit"> may sit out (bet 0)</label>
+    <label>starting money <input type="number" id="r_bank" min="100" step="100"></label>
+    <label>seed <input type="number" id="r_seed"></label>
+    <label>thinking budget (tokens) <input type="number" id="m_think" min="0" step="64"></label>
+  </div>
+  <div class="foot"><span class="msg" id="setupMsg"></span><button id="cancel">CANCEL</button><button id="go" class="on">DEAL</button></div>
+</div></div>
+<script type="module" src="js/main.js"></script>
+</body>
+</html>

@@ -126,11 +126,11 @@ src/blackjack/
     fast.py                event-free fast path for millions of rounds
     sweep.py               rules sweep, writes a results table
     metrics.py             behaviour + bankroll metrics from logs
-  server.py                FastAPI app: static files, websocket, replay
+  serve.py                 FastAPI app: static files, websocket, replay
   run.py                   CLI: headless session
 web/
   index.html
-  js/ ...                  table renderer, event player, sound, inspector, controls
+  js/                      draw, cast, table (event player + renderer), inspector, sound, main
   style-test/              the two style mockups (step 2)
 tests/
 runs/                      session logs (gitignored)
@@ -523,7 +523,17 @@ CLI:
 
 ---
 
-## 11. Server (`server.py`)
+## 11. Server (`serve.py`)
+
+**Built (step 6).** Where the code differs from the description below, the code wins:
+- The module is `src/blackjack/serve.py`: `python -m blackjack.serve --config configs/default.toml [--port 8000] [--no-start] [--no-log] [--set KEY=VALUE]`. With `--no-start` the browser opens on the setup screen.
+- The table is dealt when the first browser connects. The engine stays at most one round ahead of what a browser has shown (the browser sends `{type:"ack", round}` at each `round_end`); with no browser connected it waits. Without this a bots-only table would finish thousands of rounds before the first card is drawn.
+- Messages the browser gets besides the logged events: `hello` (config, all events so far, the unanswered request), `asking` (which slow seats, LLM or human, are being asked, with the legal options), `llm_prompt` (the exact prompt, sent before generation starts), `thought_delta`, `paused`, `error`. None of these are written to the log.
+- Scripted seats attach `meta.rule` to their decision events (for example "hard 11 vs 6 -> double", or the counter's own count) through `Player.explain`.
+- `players/human.py` is the human seat: its decision is a future that the websocket handler resolves; an illegal choice is ignored.
+- A config may carry `stacked = [...]` (a fixed card order) for demos and tests.
+- Only one generation runs on the GPU at a time (a lock in `Runner.generate`). A stopped session's generation in flight is not cancelled; the next table waits for it.
+- Tests: `tests/test_server.py`.
 
 FastAPI + uvicorn, one process that also holds the model.
 
@@ -537,6 +547,14 @@ FastAPI + uvicorn, one process that also holds the model.
 ---
 
 ## 12. The table UI
+
+**Built (steps 6 and 7).** Plain ES modules in `web/js/`, no build step:
+- `draw.js` pixel primitives (300x240 logical pixels shown at 4x, the 3x5 font, 13x17 cards, chips, plates, bubbles, the room), `cast.js` the characters and personas (data-driven: add a sprite function and an entry in `CAST`), `table.js` the view state, the event player (one handler per event type, each returns how long its motion takes) and the renderer, `inspector.js`, `sound.js` (all synthesised), `main.js` (websocket, replay, controls, setup screen, human buttons).
+- Cast so far: Granny Wren and Big Sal (basic), Dice Moreno (random), Quentin / Rusty / Ada (tin robots for LLM seats), The Professor (reference counter), a stool with a YOUR SEAT sign (human). A persona name from the config that is not in the cast keeps its name and gets a sprite for its kind.
+- Controls: pause, 1x / 2x / 4x / MAX (no animation), STEP (one event, while paused), sound on/off, NEW TABLE (setup screen), REPLAY (any saved run, with a scrubber by round). Keys: space, `.`, `m`; for the human seat `h s d p`, `y n`, and `1`-`6` for bets.
+- URL parameters: `?run=<session>&round=N` opens a replay, `&seat=N` opens the Inspector on a seat, `&speed=2|4|max`.
+- Inspector: per seat, every decision can be paged through; for an LLM seat it shows the prompt (system prompt and earlier messages folded), the thinking (streamed while live), the raw answer and what it was parsed to, cut-off / retry / fault marks, tokens and seconds, the bet-vs-true-count chart with its correlation, and the empty implant slot. The hidden count strip is always visible at the bottom.
+- Not built: the dealer has one fixed look; table talk is shown as a bubble but was only tried with the tiny test model; sound was checked for errors but never listened to (built in a headless browser).
 
 ### 12.1 Style test (done: pixel saloon chosen)
 
@@ -598,8 +616,8 @@ Each step ends with something run and looked at. Do not start a step before the 
 3. **Engine.** Done (51 tests pass). Sections 6.1-6.6. Tests: hand values (soft/hard, naturals, split 21 is not a natural); every legal-option rule; payouts for win / lose / push / blackjack / double / split / insurance / dealer blackjack with peek; shuffle only between rounds; bankroll never negative; same seed gives an identical event log; log round-trips through JSONL. A scripted-only session of 10,000 rounds runs without error and money is conserved (sum of deltas equals bankroll changes).
 4. **Scripted players, reference counter, sweep.** Sections 7 and 8. Tests: chart spot checks; counter's own running count equals shoe ground truth; basic strategy flat bettor measures about -0.4% to -0.6% on the starting rules (a sanity check that engine and chart are right; a number far from this means a bug). Run the sweep. Done: the user picked 2 decks / 75% / 3:2 / 0-1600 ladder (decision 11).
 5. **LLM runner and LLM player.** Section 9. Tests with tiny-gpt2 on CPU for the loop mechanics (batching with different lengths, finish handling, the seam test with the test-double implant: read, force, add). Then with Qwen3-4B: thinking is produced and closed, answers parse, budget cut-off works, a 50-round session with one plain round-span LLM seat completes; report fault rate and measured seconds per decision. The count-reconstruction test from 9.3 passes. Run one shoe each of plain/shoe-span and coached/shoe-span and print metrics.
-6. **Server + table UI.** Sections 11, 12.2-12.4, in the chosen style. Check by driving it in a browser and looking: a live game with scripted seats; a live game with the LLM seat; a human seat playing a round including a split and insurance; replay of a saved run with scrubbing; all speeds; sound on and muted.
-7. **Inspector.** Check: prompt, streaming thinking, answer, faults, ground-truth strip and bet-vs-count chart are correct against the log for a known session; empty implant slot present.
+6. **Server + table UI.** Done. Sections 11, 12.2-12.4, in the chosen style. Check by driving it in a browser and looking: a live game with scripted seats; a live game with the LLM seat; a human seat playing a round including a split and insurance; replay of a saved run with scrubbing; all speeds; sound on and muted.
+7. **Inspector.** Done. Check: prompt, streaming thinking, answer, faults, ground-truth strip and bet-vs-count chart are correct against the log for a known session; empty implant slot present.
 8. **Wrap-up.** README with how to run headless, live and replay; update `CONTEXT.md` if new terms appeared.
 
 ---

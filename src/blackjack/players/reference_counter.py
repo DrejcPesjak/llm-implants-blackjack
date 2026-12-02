@@ -78,3 +78,8 @@ class ReferenceCounter(Player):
             if total == 9 and ((up == 2 and tc >= 1) or (up == 7 and tc >= 3)):
                 return "double"
         return choice
+
+    def explain(self, req, choice) -> dict:
+        from .basic_strategy import explain_play
+        tc = f"true count {self.true_count:+.1f} (running {self.running:+d})"
+        return {"rule": explain_play(req, choice, tc, tc), "true_count": round(self.true_count, 2), "running": self.running}

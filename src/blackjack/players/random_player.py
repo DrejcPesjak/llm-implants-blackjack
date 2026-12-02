@@ -10,3 +10,6 @@ class RandomPlayer(Player):
         if req.kind == "bet":
             return min_bet_choice(req.legal)
         return self.rng.choice(req.legal)
+
+    def explain(self, req, choice) -> dict:
+        return {"rule": f"picked at random from {', '.join(req.legal)} -> {choice}"}

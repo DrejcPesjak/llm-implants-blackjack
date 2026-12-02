@@ -82,3 +82,14 @@ _Avoid_: Banter, chat
 **Decision**:
 One choice a player makes: a bet size, a play (hit, stand, double, split), or taking insurance. Surrender is not offered.
 _Avoid_: Move, action
+
+**Live session**:
+A table that is being played now and watched in the browser as it happens.
+_Avoid_: game, match
+
+**Replay**:
+Watching a finished session again from its log, at any speed and from any round.
+
+**Cast**:
+The set of personas available to sit at the table.
+

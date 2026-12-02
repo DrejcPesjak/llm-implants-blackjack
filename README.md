@@ -1,6 +1,6 @@
 # llm-implants-blackjack
 
-A blackjack table where language models, scripted bots and a human can sit together. It is the test bed for a later experiment: a small hand-built **implant** that reads a model's residual stream and lets it count cards. Stage 1 (this code) is the table only; the implant has a seam but no implementation.
+A blackjack table where language models, scripted bots and a human can sit together. It is the test bed for a later experiment: a small hand-built **implant** that reads a model's residual stream and lets it count cards. Stage 1 (this code) is the table only; the implant has a seam but no implementation. The table is drawn as a pixel-art saloon with an Inspector beside it that shows what each player sees, thinks and answers.
 
 - `PLAN.md`: the full stage-1 plan and what has been built.
 - `CONTEXT.md`: glossary of the project's terms.
@@ -32,12 +32,27 @@ All commands from the repo root with `PYTHONPATH=src`.
 .venv/bin/python -m blackjack.run --config configs/default.toml --rounds 10      # one LLM seat
 .venv/bin/python -m blackjack.run --config configs/conditions.toml               # three LLM setups + counter
 
+# the table in a browser (live): open http://127.0.0.1:8000
+.venv/bin/python -m blackjack.serve --config configs/default.toml          # one LLM seat among bots
+.venv/bin/python -m blackjack.serve --config configs/scripted.toml         # bots only, no model needed
+.venv/bin/python -m blackjack.serve --no-start                             # open on the setup screen
+
 # statistics of a saved session
 .venv/bin/python -m blackjack.sim.metrics runs/<session>
 
 # the rules sweep that the house rules were chosen from
 .venv/bin/python -m blackjack.sim.sweep
 ```
+
+## The table in the browser
+
+- **NEW TABLE** opens the setup screen: who sits in each of the five seats (empty, basic strategy, random, reference counter, LLM, human), the LLM seats' condition and context span, and the house rules.
+- **Human seat**: buttons appear under the table when it is your turn. Keys: `1`-`6` for bets, `h` hit, `s` stand, `d` double, `p` split, `y` / `n` insurance.
+- **Controls**: pause (space), speed 1x / 2x / 4x / MAX, STEP (`.`, one event at a time while paused), sound (`m`).
+- **REPLAY** plays any session saved under `runs/`, with a scrubber by round. A direct link also works: `http://127.0.0.1:8000/?run=<session>&round=12&seat=3`.
+- **Inspector** (right side): click a seat to see what it was shown, its thinking (streamed live), its raw answer, faults, and its bets against the true count. The strip at the bottom shows the real count, which no player sees.
+
+Live sessions are logged to `runs/<time>-<name>-live/` like headless ones.
 
 ## Changing the table by hand
 
@@ -55,11 +70,12 @@ For a single run, override on the command line instead:
 ```
 src/blackjack/
   cards.py rules.py engine.py     the game; players are asked through a generator, everything is an event
-  session.py run.py               a table + players + JSONL log; the headless CLI
-  players/                        random, basic strategy, reference counter (Hi-Lo), LLM player
+  session.py run.py serve.py      a table + players + JSONL log; the headless CLI; the web server
+  players/                        random, basic strategy, reference counter (Hi-Lo), LLM player, human
   llm/                            runner (batched generation loop with hook points), prompts, implant protocol
   sim/                            rules sweep, metrics
 configs/                          session configs
+web/index.html, web/js/           the table UI (pixel saloon), plain ES modules, no build step
 web/style-test/                   the two look mockups; pixel.html is the chosen style
 tests/
 ```

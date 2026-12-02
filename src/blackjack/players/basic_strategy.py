@@ -60,3 +60,18 @@ class BasicStrategyPlayer(Player):
         if req.kind == "insurance":
             return "no"
         return basic_play(req.hand.cards, VALUE[req.up[0]], req.legal)
+
+    def explain(self, req, choice) -> dict:
+        return {"rule": explain_play(req, choice, "always the minimum bet", "never takes insurance")}
+
+
+def explain_play(req, choice, bet_reason, insurance_reason) -> str:
+    if req.kind == "bet":
+        return f"{bet_reason} -> {choice}"
+    if req.kind == "insurance":
+        return f"{insurance_reason} -> {choice}"
+    total, soft = hand_value(req.hand.cards)
+    cards = req.hand.cards
+    pair = len(cards) == 2 and VALUE[cards[0][0]] == VALUE[cards[1][0]]
+    what = f"pair of {cards[0][0]}s" if pair and choice == "split" else f"{'soft' if soft else 'hard'} {total}"
+    return f"{what} vs {req.up[0]} -> {choice}"

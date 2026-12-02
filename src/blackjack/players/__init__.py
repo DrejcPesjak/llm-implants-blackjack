@@ -12,6 +12,7 @@ REGISTRY: dict = {
     "basic": BasicStrategyPlayer,
     "counter": ReferenceCounter,
     "llm": "blackjack.players.llm_player:LLMPlayer",
+    "human": "blackjack.players.human:HumanPlayer",
 }
 
 

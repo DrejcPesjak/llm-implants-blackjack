@@ -32,6 +32,9 @@ class LLMGroup:
         if self.sink:
             def stream(row, phase, piece):
                 self.sink({"t": "thought_delta", "seat": ps[row].seat, "phase": phase, "text": piece})
+        if self.sink:
+            for p, q, text in zip(ps, reqs, texts):
+                self.sink({"t": "llm_prompt", "seat": p.seat, "kind": q.kind, "prompt": text})
         # rows that think and rows that do not cannot share a template pass
         gens = [None] * len(reqs)
         for flag in (True, False):

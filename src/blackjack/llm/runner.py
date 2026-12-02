@@ -7,6 +7,7 @@ is written out here with those hook points (see implant.py).
 
 from __future__ import annotations
 
+import threading
 import time
 from dataclasses import dataclass
 
@@ -99,9 +100,15 @@ class Runner:
         pick = torch.multinomial(probs / probs.sum(-1, keepdim=True), 1, generator=self.gen)
         return idx.gather(-1, pick).squeeze(-1)
 
+    _lock = threading.Lock()      # one generation at a time on the GPU, whoever asks
+
+    def generate(self, texts: list[str], **kw) -> list[Generation]:
+        with Runner._lock:
+            return self._generate(texts, **kw)
+
     @torch.no_grad()
-    def generate(self, texts: list[str], *, thinking=True, max_think=512, max_answer=12,
-                 implants=None, on_text=None) -> list[Generation]:
+    def _generate(self, texts: list[str], *, thinking=True, max_think=512, max_answer=12,
+                  implants=None, on_text=None) -> list[Generation]:
         """
         texts: fully formatted prompts, one per row.
         implants: optional list (one per row, None allowed) of objects following implant.Implant.
