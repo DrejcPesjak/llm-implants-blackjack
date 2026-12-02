@@ -138,7 +138,11 @@ export class TableView {
   see(code) { if (code) { this.count.running += HILO[code[0]]; this.count.seen++; } }
   get trueCount() { const left = this.count.shoe - this.count.seen; return left > 0 ? this.count.running / (left / 52) : 0; }
 
-  say(seat, s, secs = 1.4) { if (this.anim) seat.bubble = { text: String(s).toUpperCase().slice(0, 38), until: this.clock + secs }; }
+  say(seat, s, secs = 1.4) {
+    if (!this.anim) return;
+    for (const o of Object.values(this.seats)) if (Math.abs(o.n - seat.n) === 1) o.bubble = null;   // neighbours' bubbles would overlap
+    seat.bubble = { text: String(s).toUpperCase().slice(0, 38), until: this.clock + secs };
+  }
   mood(seat, m, secs = 2.2) { if (!this.anim) return; seat.mood = m; seat.moodUntil = this.clock + secs; }
   line(seat, occasion, ev, chance = 45) {
     const pool = seat.lines && seat.lines[occasion];
@@ -244,8 +248,9 @@ export class TableView {
           return .45;
         }
         const h = seat.hands[ev.hand]; if (!h) return 0;
-        h.end = ev.reason;
-        if (ev.reason === 'bust') { h.cards.forEach(c => { c.dim = true; }); this.mood(seat, 'mad', 2.6); this.line(seat, 'bust', ev, 60); this.snd('bust'); return .8; }
+        const bust = ev.reason === 'bust' || ev.total > 21;      // a doubled hand that went over arrives as 'double'
+        h.end = bust ? 'bust' : ev.reason;
+        if (bust) { h.cards.forEach(c => { c.dim = true; }); this.mood(seat, 'mad', 2.6); this.line(seat, 'bust', ev, 60); this.snd('bust'); return .8; }
         if (ev.reason === 'blackjack') { this.mood(seat, 'joy', 3); this.line(seat, 'blackjack', ev, 80); this.snd('blackjack'); return .9; }
         return ev.reason === '21' ? .35 : .1;
       }
@@ -389,11 +394,17 @@ export class TableView {
       const s = this.seats[n], [x, y] = seatPos[n - 1];
       plate(x, y + 2, s.name, s.out ? 'BROKE' : money(s.bankroll) + ' ' + (KIND_TAG[s.kind] || ''), this.selected === n, s.out);
     }
+    // several seats may think at once: their thoughts take turns, so the clouds never pile up
+    const thinkers = this.order.filter(n => this.seats[n].thinking && this.seats[n].thought);
+    const showing = thinkers.length ? thinkers[Math.floor(now / 1.6) % thinkers.length] : null;
     for (const n of this.order) {
       const s = this.seats[n], [x, y] = seatPos[n - 1];
-      const side = n <= 3 ? 1 : -1;
-      if (s.thinking && s.thought) { const words = s.thought.replace(/\s+/g, ' ').trim().toUpperCase().replace(/[^A-Z0-9 .,!?'$+:=()\/%-]/g, ''); cloud(x + (n === 3 ? 28 : side * 40), y - (n === 3 ? 53 : 42), words.slice(-22).replace(/^\S*\s/, '') + (f % 6 < 3 ? '.' : ' '), n === 3 ? -20 : -side * 14); }
-      else if (s.bubble && t < s.bubble.until) bubble(x + (n === 3 ? 18 : side * 36), y - (n === 3 ? 52 : 40), s.bubble.text, n === 3 ? -18 : -side * 12);
+      // where a seat's words go: [dx, dy, tail dx], chosen so they do not cover anybody's cards
+      const [dx, dy, tail] = [[4, -62, 0], [38, -38, -14], [20, -53, -18], [-38, -38, 14], [-4, -62, 0]][n - 1];
+      if (s.thinking && s.thought && n === showing) {
+        const words = s.thought.replace(/\s+/g, ' ').trim().toUpperCase().replace(/[^A-Z0-9 .,!?'$+:=()\/%-]/g, '');
+        cloud(x + dx, y + dy, words.slice(-17).replace(/^\S*\s/, '') + (f % 6 < 3 ? '.' : ' '), tail);
+      } else if (s.bubble && t < s.bubble.until) bubble(x + dx, y + dy, s.bubble.text, tail);
     }
     this.floaters = this.floaters.filter(fl => t < fl.t0 + fl.dur);
     for (const fl of this.floaters) { const k = (t - fl.t0) / fl.dur, w = tw(fl.text) + 4, y = fl.y - Math.round(k * 9); B(Math.round(fl.x - w / 2), y, w, 7, C.ink); textC(fl.text, fl.x, y + 1, fl.color); }
