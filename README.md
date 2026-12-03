@@ -75,7 +75,7 @@ src/blackjack/
   session.py run.py serve.py      a table + players + JSONL log; the headless CLI; the web server
   players/                        random, basic strategy, reference counter (Hi-Lo), LLM player, human
   llm/                            runner (batched generation loop with hook points), prompts, implant protocol
-  sim/                            rules sweep, metrics
+  sim/                            rules sweep, metrics, analyze (report + plots for one logged session)
 configs/                          session configs
 web/index.html, web/js/           the table UI (pixel saloon), plain ES modules, no build step
 web/style-test/                   the two look mockups; pixel.html is the chosen style
