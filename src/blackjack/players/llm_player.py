@@ -12,23 +12,12 @@ from .base import Player, min_bet_choice
 FALLBACK = {"play": "stand", "insurance": "no"}
 
 
-def _attempt(mode, prompt, g, choice, valid, batch) -> dict:
-    """One call to the model for one decision, as it is logged."""
-    return {"mode": mode, "prompt": prompt, "thinking": g.thinking,
-            "answer_raw": g.answer if g.answer_exact is None else g.answer_exact,
-            "choice": choice, "valid": valid, "think_stop": g.think_stop, "answer_stop": g.answer_stop,
-            "tokens_in": g.tokens_in, "tokens_out": g.tokens_out, "think_tokens": g.think_tokens,
-            "answer_tokens": g.answer_tokens, "forced": g.forced, "framing": g.framing,
-            "batch": batch, "batch_seconds": round(g.seconds, 3)}
-
-
 class LLMGroup:
     """All LLM seats of one table. Requests that arrive together become one batch."""
 
-    def __init__(self, runner, max_think=512, max_answer=32, force_close=False):
+    def __init__(self, runner, max_think=512, max_answer=40):
         self.runner = runner
         self.max_think, self.max_answer = max_think, max_answer
-        self.force_close = force_close     # old behaviour: close a thought that ran out and take the answer after it
         self.players: dict[int, "LLMPlayer"] = {}
         self.sink = None      # callable(event) for live, unlogged events (streamed thinking)
 
@@ -39,8 +28,8 @@ class LLMGroup:
         r = self.runner
         t0 = time.time()
         ps = [self.players[q.seat] for q in reqs]
-        msgs = [p.messages(q) for p, q in zip(ps, reqs)]
-        texts = [r.format(m, thinking=p.thinking) for p, m in zip(ps, msgs)]
+        users = [p.user_text(q) for p, q in zip(ps, reqs)]
+        texts = [r.format(p.history + [{"role": "user", "content": u}], thinking=p.thinking) for p, u in zip(ps, users)]
         stream = None
         if self.sink:
             def stream(row, phase, piece):
@@ -53,54 +42,50 @@ class LLMGroup:
         for flag in (True, False):
             rows = [k for k, p in enumerate(ps) if p.thinking == flag]
             if rows:
-                kw = {"close_on_budget": True} if self.force_close else {}
+                # a thought that reaches the budget is closed by the runner and the model answers out of it;
+                # the answer is one line, so generation stops at its line break (or at the answer cap)
                 out = r.generate([texts[k] for k in rows], thinking=flag, max_think=self.max_think,
                                  max_answer=self.max_answer, implants=[ps[k].implant for k in rows],
                                  on_text=(lambda row, ph, piece, rows=rows: stream(rows[row], ph, piece)) if stream else None,
-                                 **kw)
+                                 close_on_budget=True, stop_at_newline=True)
                 for k, g in zip(rows, out):
                     gens[k], sizes[k] = g, len(rows)
 
-        # first attempt: the whole answer must be one legal option, and the call must have ended by itself
-        attempts, choices = [], []
-        for k, (p, q, g) in enumerate(zip(ps, reqs, gens)):
-            choice = prompts.parse_choice(g.answer, q.legal)
-            cut = g.answer_stop != "eos" or (g.think_stop == "thinking_budget_exhausted" and not self.force_close)
-            valid = choice is not None and not cut      # a legal-looking answer at the cap may be the start of another
-            attempts.append([_attempt("thinking" if p.thinking else "answer_only", texts[k], g, choice, valid, sizes[k])])
-            choices.append(choice if valid else None)
-
-        # one fresh answer-only call for the rows that failed: same inputs, nothing of the failed attempt, no implant
-        again = [k for k, c in enumerate(choices) if c is None]
-        if again:
-            retry_texts = [r.format(msgs[k], thinking=False) for k in again]
-            out = r.generate(retry_texts, thinking=False, max_answer=self.max_answer)
-            for k, text, g in zip(again, retry_texts, out):
-                choice = prompts.parse_choice(g.answer, reqs[k].legal)
-                valid = choice is not None and g.answer_stop == "eos"
-                attempts[k].append(_attempt("answer_only", text, g, choice, valid, len(again)))
-                choices[k] = choice if valid else None
-
         latency = round(time.time() - t0, 3)
-        for k, (p, q, g) in enumerate(zip(ps, reqs, gens)):
-            tries = attempts[k]
-            origin = "first" if tries[0]["valid"] else "retry" if choices[k] is not None else "fallback"
-            if choices[k] is None:
-                choices[k] = min_bet_choice(q.legal) if q.kind == "bet" else FALLBACK[q.kind]
+        choices = []
+        for k, (p, q, u, g) in enumerate(zip(ps, reqs, users, gens)):
+            line = prompts.answer_line(g.answer)
+            choice = prompts.parse_choice(line, q.legal)
+            origin = "first" if choice is not None else "fallback"      # there is no second call
+            if choice is None:
+                choice = min_bet_choice(q.legal) if q.kind == "bet" else FALLBACK[q.kind]
+                kept = f"[{choice}]"                 # what the conversation remembers when the model's line was unusable
+            else:
+                kept = line
+            raw = g.answer if g.answer_exact is None else g.answer_exact
             p.last_meta = {
                 "kind": q.kind, "condition": p.condition, "context_span": p.context_span,
-                "prompt": texts[k], "thinking": g.thinking, "answer_raw": tries[0]["answer_raw"],
-                "parsed": choices[k],                      # the choice that is executed
-                "origin": origin,                          # first | retry | fallback
+                "prompt": texts[k], "thinking": g.thinking, "answer_raw": raw,
+                "parsed": choice,                          # the choice that is executed
+                "note": kept,                              # the line kept in the conversation
+                "stated_count": prompts.stated_count(line),            # the running count the model wrote, if any
+                "running_count": p.table.running, "cards_seen": p.table.seen,      # ground truth at this moment
+                "origin": origin,                          # first | fallback
                 "fault": "unparseable" if origin == "fallback" else None,
                 "think_stop": g.think_stop, "answer_stop": g.answer_stop,
-                "budget_hit": g.budget_hit, "retries": len(tries) - 1,
+                "budget_hit": g.budget_hit, "retries": 0,
                 "tokens_in": g.tokens_in, "tokens_out": g.tokens_out, "think_tokens": g.think_tokens,
-                "answer_tokens": g.answer_tokens,
-                "seconds": round(g.seconds / max(1, sizes[k]), 3),     # the first batch's time shared out over its rows
-                "latency_seconds": latency,                # from the request to the executed choice, all attempts
-                "batch": len(reqs), "forced": g.forced, "attempts": tries,
+                "answer_tokens": g.answer_tokens, "framing": g.framing,
+                "seconds": round(g.seconds / max(1, sizes[k]), 3),     # the batch's time shared out over its rows
+                "latency_seconds": latency,                # from the request to the executed choice
+                "batch": len(reqs), "forced": g.forced,
+                "attempts": [{"mode": "thinking" if p.thinking else "answer_only", "answer_raw": raw, "choice": choice,
+                              "valid": origin == "first", "think_stop": g.think_stop, "answer_stop": g.answer_stop,
+                              "think_tokens": g.think_tokens, "answer_tokens": g.answer_tokens,
+                              "batch": sizes[k], "batch_seconds": round(g.seconds, 3)}],
                 "implant": p.implant.snapshot() if p.implant is not None else None}
+            p.commit(u, kept)
+            choices.append(choice)
         return choices
 
     def talk(self, p: "LLMPlayer", happened: str) -> str:
@@ -124,66 +109,98 @@ class LLMPlayer(Player):
         self.implant = implant            # stage 1: always None; the seam for the implanted condition
         self.model_cfg: dict = {}
         self.table = None
-        # the cards this seat has seen, built from the public events: [round, [rank, ...], after a mid-round reshuffle]
-        self.rows: list[list] = []
+        self.system = ""
+        self.history: list[dict] = []     # system, then user / assistant turns since the last shuffle (or round)
+        self.pending = ""                 # blocks to put in front of the next request (a new shoe, how the round ended)
+        self.new: dict = {}               # cards that appeared since the last message: sort key -> (label, [ranks])
+        self.seen = 0                     # cards seen since the shuffle
         self.shoe_size = None
-        self.shoe_round = 1               # the round the current shoe was first dealt in
-        self.reshuffled = False           # ... and whether it was shuffled in the middle of that round
+        self.peeked = False               # the dealer has checked for blackjack and the player has not been told yet
         self.last_result = ""
 
     def attach(self, table):
         self.table = table
         if getattr(table, "llm_group", None) is None:
             cfg = self.model_cfg
-            table.llm_group = LLMGroup(get_runner(cfg), cfg.get("max_think", 512), cfg.get("max_answer", 32),
-                                       cfg.get("force_close", False))
+            table.llm_group = LLMGroup(get_runner(cfg), cfg.get("max_think", 512), cfg.get("max_answer", 40))
         self.group = table.llm_group
         self.group.players[self.seat] = self
         self.system = prompts.system_prompt(table.rules, self.condition)
         self.shoe_size = table.total_cards
+        self._reset()
 
-    # the table as text: rebuilt for every decision, nothing carried over from earlier prompts
+    def _reset(self):
+        self.history = [{"role": "system", "content": self.system}]
+
+    # ---------- the table as text ----------
+    def new_cards(self) -> list:
+        return [self.new[k] for k in sorted(self.new)]
+
     def user_text(self, req) -> str:
         t = self.table
-        seen = prompts.observation_lines([tuple(r) for r in self.rows], self.context_span, t.round,
-                                         self.shoe_size, self.shoe_round, self.reshuffled)
-        body = (prompts.bet_text(t, self.seat, req.legal) if req.kind == "bet"
-                else prompts.insurance_text(t, self.seat, req) if req.kind == "insurance"
-                else prompts.play_text(t, self.seat, req))
-        return ("\n".join(seen) + "\n\n" + body) if seen else body
+        if req.kind == "bet":
+            shoe = self.context_span == "shoe"
+            body = prompts.bet_block(t.round, t.seats[self.seat].bankroll, req.legal,
+                                     self.seen if shoe else None, self.shoe_size)
+        elif req.kind == "insurance":
+            body = prompts.insurance_block(t, self.seat, req, self.new_cards())
+        else:
+            body = prompts.play_block(t, self.seat, req, self.new_cards(), self.peeked)
+        return (self.pending + "\n\n" + body) if self.pending else body
 
-    def messages(self, req) -> list[dict]:
-        return [{"role": "system", "content": self.system}, {"role": "user", "content": self.user_text(req)}]
+    def commit(self, user: str, line: str):
+        """Keep the exchange: what was shown and the one-line answer, never the thinking."""
+        self.history += [{"role": "user", "content": user}, {"role": "assistant", "content": line}]
+        self.pending = ""
+        self.new = {}
+        self.peeked = False
 
-    def _see(self, rnd: int, cards):
-        """Each event is delivered once, so every card is added once, however many share a rank."""
-        if not self.rows or self.rows[-1][0] != rnd:
-            self.rows.append([rnd, [], self.reshuffled and self.shoe_round == rnd])
-        self.rows[-1][1].extend(c[0] for c in cards)
+    # ---------- following the table ----------
+    def _see(self, to, hand, cards):
+        """Each event is delivered once, so every card is listed once, however many share a rank."""
+        if to == "dealer":
+            key, label = (1000, 0), "Dealer"
+        elif to == "burn":
+            key, label = (1001, 0), "Dealt away"
+        elif to == self.seat:
+            split = self.table is not None and len(self.table.seats[self.seat].hands) > 1
+            key, label = (to, hand if split else 0), (f"You, hand {hand + 1}" if split else "You")
+        else:
+            key, label = (to, 0), f"Seat {to}"
+        self.new.setdefault(key, (label, []))[1].extend(c[0] for c in cards)
+        self.seen += len(cards)
 
     def on_event(self, ev: dict):
         t = ev["t"]
         if t == "shuffle":
-            # a shuffle between rounds is announced before the next round starts and still carries the old round number
+            # the count starts again, and so does the conversation
             mid = bool(ev.get("mid_round"))
-            self.rows = []
+            self._reset()
+            self.new, self.seen = {}, 0
             self.shoe_size = ev.get("shoe_size", self.shoe_size)
-            self.shoe_round, self.reshuffled = (ev["round"] if mid else ev["round"] + 1), mid
+            self.pending = prompts.shoe_block(self.shoe_size, ev["round"] if mid else None)
             if self.implant is not None and not mid:
                 self.implant.reset("shoe")
         elif t == "round_start":
             self._burned = None
+            self.peeked = False
             if self.context_span == "round":
-                self.rows = []
+                self._reset()
+                self.pending, self.new = "", {}
             if self.implant is not None:
                 self.implant.reset("round")
         elif t == "deal":
             if ev.get("face_up") and ev.get("card"):
-                self._see(ev["round"], [ev["card"]])
+                self._see(ev["to"], ev.get("hand", 0), [ev["card"]])
         elif t == "reveal":
-            self._see(ev["round"], [ev["card"]])
+            self._see("dealer", 0, [ev["card"]])
         elif t == "burn":
             self._burned = ev["cards"]
-            self._see(ev["round"], ev["cards"])
+            self._see("burn", 0, ev["cards"])
+        elif t == "peek":
+            self.peeked = not ev.get("dealer_blackjack")
         elif t == "round_end":
+            text = prompts.end_block(self.table, self.seat, self.new_cards())
+            self.pending = (self.pending + "\n\n" + text) if self.pending else text
+            self.new = {}
             self.last_result = prompts.result_text(self.table, self.seat, getattr(self, "_burned", None))

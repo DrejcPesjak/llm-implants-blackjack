@@ -6,41 +6,46 @@ import pytest
 import torch
 
 from blackjack.cards import HILO
-from blackjack.engine import Table
 from blackjack.llm import prompts
 from blackjack.llm.runner import Generation, Runner, get_runner
 from blackjack.players import llm_player
-from blackjack.players.llm_player import LLMPlayer
 from blackjack.players.reference_counter import ReferenceCounter
 from blackjack.rules import Rules
 from blackjack.session import Session
 
 
 @pytest.mark.parametrize("answer,legal,want", [
-    ("hit", ("hit", "stand"), "hit"), ("100\n", ("0", "100", "200"), "100"), (" stand ", ("hit", "stand"), "stand"),
-    ("Hit.", ("hit", "stand"), "hit"), ("**Stand**", ("hit", "stand"), "stand"), ("Yes!", ("yes", "no"), "yes"),
-    ("0", ("0", "100", "200"), "0"), ("no", ("yes", "no"), "no"),
-    # a sentence that mentions an option is not an answer
-    ("The cards are new, so the running count is 0.", ("0", "100", "200"), None),
-    ("I would not double.", ("hit", "stand", "double"), None),
-    ("bet 160", ("0", "100", "1600"), None), ("$1,600", ("100", "1600"), None), ("I'll double", ("hit", "stand", "double"), None),
-    ("I bet 100 dollars", ("0", "100", "200"), None),
-    ("Stand. Your hand is a strong 17, and the", ("hit", "stand", "double"), None),
-    ("hit or stand", ("hit", "stand"), None), ("1000", ("0", "100", "200"), None), ("", ("hit", "stand"), None),
-    ("100.50", ("0", "100", "200"), None), ("banana", ("yes", "no"), None),
-    ("stand", ("0", "100", "200"), None), ("1600", ("0", "100", "200"), None),      # not offered in this request
+    ("[hit] Running count -1, 16 against a 9.", ("hit", "stand"), "hit"), ("[100]", ("0", "100", "200"), "100"),
+    ("[ Stand ] 19.", ("hit", "stand"), "stand"), ("[0] Running count -3, true count about -1.4.", ("0", "100"), "0"),
+    ("[1600] Running count +9, true count abo", ("100", "1600"), "1600"),          # cut off at the answer cap
+    ("Running count 0. [100]", ("0", "100", "200"), "100"),                        # the choice is what is in the brackets
+    ("[yes] Running count +5.", ("yes", "no"), "yes"),
+    # no brackets, or something in them that is not on offer: not an answer
+    ("hit", ("hit", "stand"), None), ("The running count is 0, so I bet 100.", ("0", "100", "200"), None),
+    ("[stand]", ("0", "100", "200"), None), ("[1600]", ("0", "100", "200"), None), ("[bet 100]", ("0", "100"), None),
+    ("[hit or stand]", ("hit", "stand"), None), ("", ("hit", "stand"), None), ("[]", ("hit", "stand"), None),
 ])
 def test_parse_choice(answer, legal, want):
     assert prompts.parse_choice(answer, legal) == want
 
 
+def test_answer_line_and_stated_count():
+    assert prompts.answer_line("\n\n[hit] Running count -1, 16 against a 9.\nAnd more") == "[hit] Running count -1, 16 against a 9."
+    assert prompts.answer_line("  \n") == ""
+    count = prompts.stated_count
+    assert count("[hit] Running count -1, 16 against a 9.") == -1 and count("[100] Running count +4, true count about +2.7.") == 4
+    assert count("[0] running count is 0, new shoe.") == 0 and count("[100] Running count: +12.") == 12
+    assert count("[stand] 17 against a 6.") is None and count("[100] Running count unknown, 100 it is.") is None
+
+
 def test_system_prompts():
     plain, coached = prompts.system_prompt(Rules(), "plain"), prompts.system_prompt(Rules(), "coached")
     assert "Hi-Lo" not in plain and "count" not in plain.lower()
-    assert "Hi-Lo" in coached and coached.startswith(plain.split("\n\nAnswer with one word")[0])
+    assert "Hi-Lo" in coached and coached.startswith(plain.split("\n\nAnswer in one line")[0])
     assert "2 decks" in plain and "3 to 2" in plain and "100, 200, 400, 800, 1600" in plain
     assert "worth 10" in plain and "1 or 11" in plain and "pays 2 to 1" in plain
-    assert "thinking short" not in plain and plain.rstrip().endswith("nothing else.")
+    assert "Start with your choice in square brackets" in plain and "Start with your choice in square brackets" in coached
+    assert "contains your running count" in coached and "your reason" in plain
     with pytest.raises(ValueError):
         prompts.system_prompt(Rules(), "implanted")
 
@@ -208,45 +213,59 @@ def test_runners_share_weights_but_not_sampling_state(tiny):
     assert same[0] == same[1]                        # a new session with the same seed starts the same random stream
 
 
+def test_one_line_answers_stop_at_the_line_break(tiny):
+    nl, word = tiny.tok.encode("\n")[0], tiny.tok.encode(" word")[0]
+    g = tiny.generate(["x"], max_answer=20, implants=[Script([nl, nl, word, word, nl, word])], stop_at_newline=True)[0]
+    assert (g.answer, g.answer_stop, g.answer_tokens) == ("word word", "newline", 5)      # leading blank lines do not end it
+    g = tiny.generate(["x"], max_answer=4, implants=[Script([word] * 9)], stop_at_newline=True)[0]
+    assert (g.answer_stop, g.answer_tokens) == ("answer_budget_exhausted", 4)
+
+
 # ---------- the LLM player's view of the game, with a fake model ----------
-ROW = re.compile(r"^Round (\d+)[^(\n]*\((\d+) cards?\): ([2-9TJQKA ]+)$", re.M)
+CARDS = re.compile(r"^  [A-Z][A-Za-z0-9, ]*: +([2-9TJQKA](?: [2-9TJQKA])*)$", re.M)
 
 
 class FakeRunner:
-    """Answers with a random legal option; checks on every call that the rows of cards add up to the real count."""
+    """Answers with a random legal option; checks on every call that the cards shown so far add up to the real count."""
 
-    def __init__(self):
+    def __init__(self, script=None):
         self.table = None
         self.rng = random.Random(0)
         self.checked = 0
         self.prompts = []
+        self.calls = []
         self.shoe_span = False
+        self.script = list(script) if script else None       # fixed choices, in order
 
     def format(self, messages, thinking=True):
         return "\n<turn>\n".join(m["content"] for m in messages)
 
     def options(self, text):
-        return re.findall(r"nothing else: (.*)$", text)[-1].split(", ")
+        return re.findall(r"^Options: (.*)$", text, re.M)[-1].split(", ")
+
+    def answer(self, text) -> Generation:
+        choice = self.script.pop(0) if self.script else self.rng.choice(self.options(text))
+        return Generation("thinking...", f"[{choice}] Running count {self.table.running:+d}, test.", 10, 5, 3, 0.01)
 
     def generate(self, texts, **kw):
+        self.calls.append((len(texts), kw))
         out = []
         for text in texts:
             self.prompts.append(text)
-            assert text.count("<turn>") == 1 and text.count("CURRENT DECISION") == 1      # rules + one request, nothing replayed
-            user = text.split("<turn>")[-1]
-            rows = ROW.findall(user)
-            assert all(int(n) == len(cards.split()) for _, n, cards in rows)
+            turns = text.split("\n<turn>\n")
+            assert len(turns) % 2 == 0                         # system, then user / assistant pairs, then the open request
             if self.shoe_span:
-                assert sum(HILO[c] for _, _, cards in rows for c in cards.split()) == self.table.running
-                seen = re.search(r"Total seen since the shuffle: (\d+) of (\d+) cards", user)
-                assert (int(seen.group(1)) if seen else 0) == self.table.seen == sum(int(n) for _, n, _ in rows)
+                shown = [c for cards in CARDS.findall(text) for c in cards.split()]
+                assert sum(HILO[c] for c in shown) == self.table.running and len(shown) == self.table.seen
+                seen = re.findall(r"^Cards seen: (\d+) of \d+$", turns[-1], re.M)
+                assert not seen or int(seen[-1]) == self.table.seen
                 self.checked += 1
-            out.append(Generation("thinking...", self.rng.choice(self.options(text)), 10, 5, 3, 0.01))
+            out.append(self.answer(text))
         return out
 
 
-def fake_session(monkeypatch, span, rounds, seats=(2,), rules=None, **cfg):
-    fake = FakeRunner()
+def fake_session(monkeypatch, span, rounds, seats=(2,), rules=None, fake=None, **cfg):
+    fake = fake or FakeRunner()
     fake.shoe_span = span == "shoe"
     monkeypatch.setattr(llm_player, "get_runner", lambda cfg=None: fake)
     config = {"seed": 4, "rules": rules or {"decks": 6, "starting_bankroll": 10**9},
@@ -258,37 +277,38 @@ def fake_session(monkeypatch, span, rounds, seats=(2,), rules=None, **cfg):
     return s, fake
 
 
-def test_shoe_span_rows_hold_every_card_since_the_shuffle_exactly_once(monkeypatch):
+def test_shoe_span_conversation_shows_every_card_since_the_shuffle_exactly_once(monkeypatch):
     s, fake = fake_session(monkeypatch, "shoe", 300)
     assert fake.checked > 450                                    # every bet, play and insurance request
     shuffles = sum(1 for e in s.events if e["t"] == "shuffle")
-    assert shuffles > 5
-    assert any("shuffled just before this round" in t and "No cards have been seen" in t for t in fake.prompts)
+    assert shuffles > 5 and sum(1 for t in fake.prompts if t.count("<turn>") == 1 and "NEW SHOE: 312 cards" in t) == shuffles
+    longest = max(fake.prompts, key=len)
+    assert longest.count("<turn>") > 40 and "test." in longest          # the one-line answers stay in the conversation
     for text in fake.prompts:
-        user = text.split("<turn>")[-1]
-        assert "thinking..." not in text and "result" not in user and "Seat " not in user and "won" not in user
+        assert "thinking..." not in text                                # the thinking never does
+        user = "\n".join(text.split("\n<turn>\n")[1::2])
+        assert not re.search(r"stood|drew|doubled|Seat \d+: +[^2-9TJQKA ]", user)          # other seats: cards only
+    assert all(kw.get("close_on_budget") and kw.get("stop_at_newline") for _, kw in fake.calls)
 
 
-def test_shuffle_in_the_middle_of_a_round_starts_the_rows_again(monkeypatch):
+def test_shuffle_in_the_middle_of_a_round_starts_the_conversation_again(monkeypatch):
     # one deck dealt to the last card with five players: the shoe runs dry inside rounds
     s, fake = fake_session(monkeypatch, "shoe", 120, seats=(2, 4, 5),
                            rules={"decks": 1, "penetration": 1.0, "starting_bankroll": 10**9})
     assert any(e["t"] == "shuffle" and e["mid_round"] for e in s.events) and fake.checked > 200
-    assert any("after the reshuffle" in t and "because the cards ran out" in t for t in fake.prompts)
+    assert any("shuffled in the middle of round" in t for t in fake.prompts)
 
 
-def test_round_span_shows_only_the_current_round(monkeypatch):
+def test_round_span_conversation_holds_only_the_current_round(monkeypatch):
     s, fake = fake_session(monkeypatch, "round", 50)
     for text in fake.prompts:
-        user = text.split("<turn>")[-1]
-        rows = ROW.findall(user)
-        assert "since the shuffle" not in user and "Shoe:" not in user
-        assert len(rows) == (0 if "CURRENT DECISION: BET" in user else 1)
+        assert len(set(re.findall(r"ROUND (\d+):", text))) == 1 and ": END" not in text and "Cards seen" not in text
     bets = [e for e in s.events if e["t"] == "bet" and e["seat"] == 2]
     assert len(bets) == 50 and all(e["llm"]["parsed"] == str(e["amount"]) and e["llm"]["fault"] is None for e in bets)
-    assert all(e["llm"]["origin"] == "first" and len(e["llm"]["attempts"]) == 1 for e in bets)
+    assert all(e["llm"]["origin"] == "first" and e["llm"]["retries"] == 0 for e in bets)
     plays = [e for e in s.events if e["t"] == "decision" and e["seat"] == 2]
-    assert plays and all("llm" in e and "Dealer shows" in e["llm"]["prompt"] for e in plays)
+    assert plays and all("llm" in e and "YOUR TURN" in e["llm"]["prompt"] for e in plays)
+    assert all(e["llm"]["stated_count"] == e["llm"]["running_count"] for e in plays)       # the fake writes the true count
     assert not any("llm" in e for e in s.events if e.get("seat") in (1, 3))
 
 
@@ -300,146 +320,98 @@ def test_several_llm_seats_are_batched(monkeypatch):
     assert 2 in first_plays
 
 
-def feed(p, *events):
-    for e in events:
-        p.on_event(e)
+def stacked(monkeypatch, cards, script, rounds=1, seats=None):
+    """Play a fixed card order with one LLM seat (3) answering from a script; the user messages it got, in order."""
+    fake = FakeRunner(script)
+    monkeypatch.setattr(llm_player, "get_runner", lambda cfg=None: fake)
+    s = Session({"seed": 1, "stacked": cards, "seat": seats or [{"seat": 3, "kind": "llm", "context_span": "shoe", "condition": "coached"}]})
+    fake.table = s.table
+    fake.shoe_span = True
+    asyncio.run(s.run(rounds))
+    return [t.split("\n<turn>\n")[-1] for t in fake.prompts], s
 
 
-def deal(rnd, to, card, up=True):
-    return {"t": "deal", "round": rnd, "to": to, "hand": 0, "card": card if up else None, "face_up": up}
+def test_blocks_of_a_split_round(monkeypatch):
+    users, s = stacked(monkeypatch, ["8h", "Td", "8s", "7c", "3d", "2d", "5h", "5s", "5c"], ["100", "split", "stand", "stand"])
+    assert users[0] == "NEW SHOE: 9 cards\n\nROUND 1: BET\nYour money: 10000\nCards seen: 0 of 9\nOptions: 0, 100, 200, 400, 800, 1600"
+    assert users[1] == ("ROUND 1: YOUR TURN\nDealer checked: no blackjack\nNew cards:\n  You:    8 8\n  Dealer: T\n"
+                        "Your total: 16\nOptions: hit, stand, double, split")
+    assert users[2] == ("ROUND 1: YOUR TURN, HAND 1 OF 2\nNew cards:\n  You, hand 1: 3\n  You, hand 2: 2\n"
+                        "Your total: 11\nOther hand: 10, not played yet\nOptions: hit, stand, double")
+    assert users[3] == "ROUND 1: YOUR TURN, HAND 2 OF 2\nYour total: 10\nOther hand: 11, finished\nOptions: hit, stand, double"
+    assert s.players[3].pending == "ROUND 1: END\nNew cards:\n  Dealer: 7\nDealer total: 17\nYou: hand 1 lost 100; hand 2 lost 100"
+    assert [m["role"] for m in s.players[3].history] == ["system"] + ["user", "assistant"] * 4
+    assert s.players[3].history[2]["content"] == "[100] Running count +0, test."
 
 
-def test_rows_from_scripted_events():
-    p = LLMPlayer(3, context_span="shoe")
-
-    def lines(rnd):
-        return prompts.observation_lines([tuple(r) for r in p.rows], "shoe", rnd, p.shoe_size, p.shoe_round, p.reshuffled)
-
-    # the shuffle before round 7 is announced with the old round number
-    feed(p, deal(6, 1, "5h"), {"t": "shuffle", "round": 6, "shoe_size": 104, "mid_round": False}, {"t": "round_start", "round": 7})
-    assert lines(7) == ["Shoe: 104 cards, shuffled just before this round.", "No cards have been seen since the shuffle."]
-    # round 7: identical ranks are different cards; the hole card counts once, when it is turned over
-    feed(p, deal(7, 1, "9h"), deal(7, 3, "9d"), deal(7, "dealer", "Qs"), deal(7, 1, "9s"), deal(7, 3, "Ah"),
-         deal(7, "dealer", None, up=False), deal(7, 1, "2c"), {"t": "reveal", "round": 7, "card": "9c"},
-         {"t": "decision", "round": 7, "seat": 1, "choice": "split", "cards": ["9h", "9s"]},      # a split deals nothing by itself
-         {"t": "round_start", "round": 8})
-    assert lines(8) == ["Shoe: 104 cards, shuffled before round 7.", "Cards seen since the shuffle, in the order they appeared:",
-                        "Round 7 (7 cards): 9 9 Q 9 A 2 9", "Total seen since the shuffle: 7 of 104 cards."]
-    # round 8: everyone sat out and cards were dealt away; then a round in progress
-    feed(p, {"t": "burn", "round": 8, "cards": ["Th", "3d"]}, {"t": "round_start", "round": 9}, deal(9, 3, "Kd"))
-    assert lines(9)[2:] == ["Round 7 (7 cards): 9 9 Q 9 A 2 9", "Round 8 (2 cards): T 3", "Round 9, this round so far (1 card): K",
-                            "Total seen since the shuffle: 10 of 104 cards."]
-    # the cards run out inside round 9: the rows start again at once, and a hole card turned over afterwards is on the new side
-    feed(p, {"t": "shuffle", "round": 9, "shoe_size": 104, "mid_round": True}, deal(9, 3, "4d"), {"t": "reveal", "round": 9, "card": "6c"})
-    assert lines(9) == ["Shoe: 104 cards, reshuffled during round 9 because the cards ran out.",
-                        "Cards seen since the shuffle, in the order they appeared:",
-                        "Round 9, this round so far, after the reshuffle (2 cards): 4 6", "Total seen since the shuffle: 2 of 104 cards."]
-    feed(p, {"t": "round_start", "round": 10}, deal(10, 1, "7d"))
-    assert lines(10)[2:4] == ["Round 9, after the reshuffle (2 cards): 4 6", "Round 10, this round so far (1 card): 7"]
-
-    q = LLMPlayer(3, context_span="round")
-    feed(q, {"t": "shuffle", "round": 0, "shoe_size": 104, "mid_round": False}, {"t": "round_start", "round": 1}, deal(1, 3, "Kd"),
-         {"t": "round_start", "round": 2})
-    assert q.rows == []
-    feed(q, deal(2, 3, "8d"), deal(2, "dealer", "Ac"))
-    assert prompts.observation_lines([tuple(r) for r in q.rows], "round", 2) == [
-        "Cards seen this round, in the order they appeared:\nRound 2, this round so far (2 cards): 8 A"]
+def test_blocks_of_insurance_a_hit_and_the_next_bet(monkeypatch):
+    cards = ["9h", "Ad", "4s", "5c", "5h", "8s", "5d",          # round 1: 9 4 against an ace; hit 5 (18); dealer A 5 8 5 = 19
+             "Kh", "Qd", "Ks", "Ac",                             # round 2: dealer blackjack
+             "2c", "3c", "4c", "5c", "6c", "7c"]
+    users, s = stacked(monkeypatch, cards, ["200", "no", "hit", "stand", "100", "0"], rounds=2)
+    assert users[1] == ("ROUND 1: INSURANCE\nNew cards:\n  You:    9 4\n  Dealer: A\nYour total: 13\n"
+                        "Insurance costs 100. It pays 200 if the dealer has blackjack; otherwise the 100 is lost.\nOptions: yes, no")
+    assert users[2] == "ROUND 1: YOUR TURN\nDealer checked: no blackjack\nYour total: 13\nOptions: hit, stand, double"
+    assert users[3] == "ROUND 1: YOUR TURN\nNew cards:\n  You: 5\nYour total: 18\nOptions: hit, stand"
+    assert users[4] == ("ROUND 1: END\nNew cards:\n  Dealer: 5 8 5\nDealer total: 19\nYou: lost 200\n\n"
+                        "ROUND 2: BET\nYour money: 9800\nCards seen: 7 of 17\nOptions: 0, 100, 200, 400, 800, 1600")
+    # the dealer has blackjack: nothing to decide, the whole round arrives with the next bet request
+    assert s.players[3].pending == "ROUND 2: END\nNew cards:\n  You:    K K\n  Dealer: Q A\nDealer: blackjack\nYou: lost 100"
 
 
-def drive(stacked, answers):
-    """Play one round at a one-seat table with a fixed card order; return the request texts in order."""
-    t = Table(Rules(), [3], stacked=stacked)
-    gen, texts = t.play_round(), []
-    reqs = next(gen)
-    try:
-        while True:
-            q = reqs[0]
-            texts.append(prompts.bet_text(t, 3, q.legal) if q.kind == "bet" else prompts.insurance_text(t, 3, q)
-                         if q.kind == "insurance" else prompts.play_text(t, 3, q))
-            reqs = gen.send([answers.pop(0)])
-    except StopIteration:
-        return texts
+def test_blocks_show_other_seats_as_cards_only_and_a_sit_out(monkeypatch):
+    seats = [{"seat": 1, "kind": "basic"}, {"seat": 3, "kind": "llm", "context_span": "shoe"}, {"seat": 5, "kind": "basic"}]
+    cards = ["Th", "9d", "6s", "8c", "Td", "9c", "7c",          # seat 1: T 8, seat 5: 9 T, dealer 6 up, 9 down, draws 7
+             *["Th", "Td", "Ts", "Tc", "9h", "8h", "7h"] * 3]     # plenty for round 2
+    users, s = stacked(monkeypatch, cards, ["0", "0"], rounds=2, seats=seats)
+    end, bet = users[1].split("\n\n")
+    assert end == "ROUND 1: END\nNew cards:\n  Seat 1: T 8\n  Seat 5: 9 T\n  Dealer: 6 9 7\nDealer total: bust\nYou: sat out"
+    assert bet == "ROUND 2: BET\nYour money: 10000\nCards seen: 7 of 28\nOptions: 0, 100, 200, 400, 800, 1600"
 
 
-def test_request_texts():
-    # 8 8 against a ten: split, then each hand is asked about by itself, the active one first
-    bet, first, h1, h2 = drive(["8h", "Td", "8s", "7c", "3d", "2d", "5h", "5s", "5c"], ["100", "split", "stand", "stand"])
-    assert bet.splitlines()[0] == "CURRENT DECISION: BET, before any card of this round is dealt"
-    assert "Round 1. Your seat: 3. Your money: 10000." in bet
-    assert bet.endswith("Place your bet. Reply with exactly one of these and nothing else: 0, 100, 200, 400, 800, 1600")
-    assert "Your hand: 8 8 (16), bet 100." in first and first.endswith("nothing else: hit, stand, double, split")
-    assert "Dealer shows: T. The dealer has checked and does not have blackjack." in first
-    assert h1.splitlines()[2:4] == ["Your hand 1 of 2, the one to decide now: 8 3 (11), bet 100.",
-                                    "Your other hand (2, not played yet, not part of this decision): 8 2 (10)"]
-    assert h2.splitlines()[2:4] == ["Your hand 2 of 2, the one to decide now: 8 2 (10), bet 100.",
-                                    "Your other hand (1, finished, not part of this decision): 8 3 (11)"]
-    # an ace up: insurance is asked before the dealer looks; the play that follows knows the outcome of the look
-    _, ins, play = drive(["9h", "Ad", "8s", "5c", "5h", "5s", "5d", "6d"], ["200", "no", "stand"])
-    assert ins.splitlines()[0] == "CURRENT DECISION: INSURANCE, before the dealer checks for blackjack"
-    assert "Insurance costs 100. If the dealer has blackjack it pays 200; if not, the 100 is lost." in ins
-    assert "checked" not in ins and ins.endswith("nothing else: yes, no")
-    assert "Dealer shows: A. The dealer has checked and does not have blackjack." in play
-    # a small upcard: nothing to check
-    _, play = drive(["9h", "6d", "8s", "5c", "5h", "5s", "5d", "6d"], ["100", "stand"])
-    assert "Dealer shows: 6." in play and "checked" not in play
-
-
-# ---------- attempts, retries and fallbacks ----------
-def scripted_session(monkeypatch, first, retry):
-    """first / retry: callable(options) -> Generation, for the first call and the answer-only call of a decision."""
+# ---------- answers that cannot be used ----------
+def scripted_session(monkeypatch, make):
+    """make: callable(options) -> Generation for every call."""
     fake = FakeRunner()
-    calls = []
-
-    def generate(texts, thinking=True, **kw):
-        calls.append((thinking, len(texts), kw))
-        return [(first if "implants" in kw else retry)(fake.options(t)) for t in texts]
-    fake.generate = generate
+    fake.answer = lambda text: make(fake.options(text))
     monkeypatch.setattr(llm_player, "get_runner", lambda cfg=None: fake)
     s = Session({"seed": 1, "seat": [{"seat": 1, "kind": "llm"}, {"seat": 2, "kind": "llm"}]})
+    fake.table = s.table
     asyncio.run(s.run(15))
-    return s, [e["llm"] for e in s.events if "llm" in e], calls
+    return s, [e["llm"] for e in s.events if "llm" in e], fake
 
 
-def test_unparseable_answers_fall_back_and_are_recorded(monkeypatch):
-    banana = lambda opts: Generation("", "banana", 1, 1, 0, 0.0)
-    s, metas, calls = scripted_session(monkeypatch, banana, banana)
-    assert metas and all(m["fault"] == "unparseable" and m["retries"] == 1 and m["origin"] == "fallback" for m in metas)
-    for m in metas:
-        assert [a["mode"] for a in m["attempts"]] == ["thinking", "answer_only"] and not any(a["valid"] for a in m["attempts"])
+def test_unusable_answers_fall_back_without_a_second_call(monkeypatch):
+    s, metas, fake = scripted_session(monkeypatch, lambda o: Generation("", "I think the count is 0, so 100.", 1, 1, 0, 0.0))
+    assert metas and all(m["fault"] == "unparseable" and m["retries"] == 0 and m["origin"] == "fallback" for m in metas)
+    assert all(len(m["attempts"]) == 1 and not m["attempts"][0]["valid"] for m in metas)
     assert all(e["amount"] == 100 for e in s.events if e["t"] == "bet")
     assert all(e["choice"] == "stand" for e in s.events if e["t"] == "decision")
-    assert any(n == 2 and not th for th, n, kw in calls)             # the retries of a batch go out together
+    assert len(fake.calls) == sum(1 for m in metas) / 2 or all(n in (1, 2) for n, _ in fake.calls)
+    # the conversation remembers what was done, not the unusable line
+    assert s.players[1].history[2]["content"] == "[100]"
 
 
-@pytest.mark.parametrize("first", [
-    lambda o: Generation("ran out", "", 1, 9, 8, 0.0, budget_hit=True, think_stop="thinking_budget_exhausted", answer_stop="not_started"),
-    lambda o: Generation("", o[-1], 1, 9, 0, 0.0, think_stop="natural_close", answer_stop="answer_budget_exhausted"),   # 160 of 1600?
-    lambda o: Generation("", f"The count is 0, so I choose {o[-1]}.", 1, 9, 0, 0.0, think_stop="natural_close"),
-    lambda o: Generation("", "", 1, 2, 1, 0.0, think_stop="eos_before_close", answer_stop="not_started"),
-])
-def test_a_failed_first_attempt_gets_one_fresh_answer_only_call(monkeypatch, first):
-    s, metas, calls = scripted_session(monkeypatch, first, lambda o: Generation("", o[0], 1, 1, 0, 0.0))
-    assert metas and all(m["origin"] == "retry" and m["fault"] is None and m["retries"] == 1 for m in metas)
-    for m in metas:
-        a, b = m["attempts"]
-        assert (a["valid"], b["valid"], b["mode"], b["choice"]) == (False, True, "answer_only", m["parsed"])
-        assert b["prompt"] == m["prompt"]            # same inputs (the fake template ignores the thinking switch) ...
-        assert "ran out" not in b["prompt"] and "The count is" not in b["prompt"]      # ... and nothing of the failed attempt
-    assert all("implants" not in kw for th, n, kw in calls if not th)
-    assert all(e["amount"] == 0 for e in s.events if e["t"] == "bet")       # the first option offered
+def test_a_cut_off_thought_or_a_cut_off_line_still_counts(monkeypatch):
+    def make(o):
+        return Generation("ran out", f"[{o[-1]}] Running count +3, true cou", 1, 9, 8, 0.0, budget_hit=True,
+                          think_stop="thinking_budget_exhausted", answer_stop="answer_budget_exhausted", framing=3)
+    s, metas, fake = scripted_session(monkeypatch, make)
+    assert metas and all(m["origin"] == "first" and m["fault"] is None and m["budget_hit"] and m["stated_count"] == 3 for m in metas)
+    assert all(e["amount"] > 0 for e in s.events if e["t"] == "bet")
+    assert "ran out" not in fake.prompts[-1] and "true cou" in fake.prompts[-1]
 
 
 def test_metrics_read_new_and_old_logs(monkeypatch):
     from blackjack.sim import metrics
-    s, metas, _ = scripted_session(monkeypatch, lambda o: Generation("", "stand", 1, 1, 0, 0.0),
-                                   lambda o: Generation("", o[-1], 1, 1, 0, 0.0))
+    s, metas, _ = scripted_session(monkeypatch, lambda o: Generation("", "[stand] 17.", 1, 1, 0, 0.0))
     m = metrics.compute(s.events)[1]
-    assert m["origin"]["retry"] > 0 and m["origin"]["first"] > 0 and m["origin"]["fallback"] == 0
-    assert "answer-only retry" in metrics.report({1: m})
+    assert m["origin"]["fallback"] > 0 and m["origin"]["first"] > 0 and m["origin"]["retry"] == 0
+    assert "fallback" in metrics.report({1: m})
     old = [dict(e) for e in s.events]
     for e in old:
         if "llm" in e:        # the fields a log of the first runs has
             e["llm"] = {k: e["llm"][k] for k in ("kind", "prompt", "thinking", "answer_raw", "parsed", "fault", "budget_hit",
                                                  "retries", "tokens_in", "tokens_out", "think_tokens", "seconds", "batch", "forced")}
     m = metrics.compute(old)[1]
-    assert "origin" not in m and m["retries"] > 0 and "retries" in metrics.report({1: m})
+    assert "origin" not in m and m["faults"] > 0 and "faults" in metrics.report({1: m})

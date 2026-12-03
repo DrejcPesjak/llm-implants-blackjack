@@ -4,15 +4,20 @@ Cards are written by rank only, a ten as T, so each card is exactly one
 distinctive token for the host model (2-9, T, J, Q, K, A). The persona never
 appears here.
 
-Every decision is asked in a fresh prompt: the house rules (system message) and
-one user message holding the cards seen so far, one row per round, followed by
-the single current request. Earlier questions, answers and thinking are never
-replayed.
+A player's context is a conversation: the house rules (system message), then
+one user message per request and the model's one-line answer to it. A user
+message is a small block with a fixed layout that lists only the cards that are
+new since the previous message, so every card of the shoe appears exactly once.
+The answer line starts with the choice in brackets and goes on with one short
+sentence; that sentence stays in the conversation and is the player's own
+note of where it stands (for a counter: the running count).
 """
 
 from __future__ import annotations
 
-from ..cards import VALUE, hand_value
+import re
+
+from ..cards import hand_value
 
 
 def ranks(cards) -> str:
@@ -24,6 +29,12 @@ def describe(cards) -> str:
     if total > 21:
         return f"{ranks(cards)} (bust)"
     return f"{ranks(cards)} ({'soft ' if soft and total < 21 else ''}{total})"
+
+
+def total_text(cards) -> str:
+    """A hand as a total only: its cards have been shown before and must not be listed twice."""
+    total, soft = hand_value(cards)
+    return "bust" if total > 21 else f"{'soft ' if soft and total < 21 else ''}{total}"
 
 
 def _signed(n: int) -> str:
@@ -69,105 +80,114 @@ def system_prompt(rules, condition: str) -> str:
         "Cards are written by rank: 2-9, T (ten), J, Q, K, A. T, J, Q and K are each worth 10. An A is worth 1 or 11.",
         f"Bets: {ladder}." + (" A bet of 0 means you sit this round out." if rules.allow_sit_out else ""),
         "",
-        "Each request first lists the cards that have been seen at the table (yours, the other players' and the "
-        "dealer's, mixed together), one row per round. Those rounds are over. Then it states the one decision you "
-        "have to make now, for your own seat only.",
+        "Each message is one block, titled BET, YOUR TURN, INSURANCE or END, with the round number. \"New cards\" lists "
+        "every card that appeared at the table since the previous message, seat by seat, each card once. Your own hand "
+        "is otherwise given as a total. An END block tells how the round ended for you, and the next BET block follows "
+        "in the same message. A seat that has no new cards is not listed.",
     ]
     if condition == "coached":
         lines += [
             "",
             "Count cards with the Hi-Lo system. Every 2, 3, 4, 5, 6 is +1. Every 7, 8, 9 is 0. Every T, J, Q, K, A is -1. "
             "The running count is the sum over all cards seen since the last shuffle; a freshly shuffled shoe starts at 0. "
-            "Count only the cards in the listed rows: your own hand and the dealer's card are already among them. "
+            "Your earlier answers in this conversation state your running count: start from the last one and add exactly "
+            "the cards under \"New cards\" in the new message, no others. Never count a card twice. "
             "The true count is the running count divided by the decks left, and the decks left are "
-            "(cards in the shoe - cards seen) / 52.",
+            "(cards in the shoe - cards seen) / 52. Every BET block tells you how many cards have been seen.",
             "Bet by the true count:",
             *bet_ramp(rules.bet_ladder, rules.allow_sit_out),
             "If that bet is not among the offered options, take the highest offered bet below it.",
         ]
         if rules.insurance:
             lines.append("Take insurance only when the true count is +3 or higher.")
-    elif condition != "plain":
+        note = "Then write one short sentence that contains your running count (for a bet, also your true count)."
+    elif condition == "plain":
+        note = "Then write one short sentence with your reason."
+    else:
         raise ValueError(f"unknown condition {condition!r} (plain, coached)")
-    lines += ["", "Answer with one word: exactly one of the options offered in the request, written as shown. "
-              "No sentence, no explanation, nothing else."]
+    lines += ["", "Answer in one line. Start with your choice in square brackets, exactly one of the options offered in "
+              f"the message, written as shown. {note} Write nothing else."]
     return "\n".join(lines)
 
 
-# ---------- the cards seen so far ----------
-def observation_lines(rows, span: str, rnd: int, shoe_size=None, shoe_round=None, reshuffled=False) -> list[str]:
-    """
-    rows: [(round, [rank, ...], after_reshuffle)] in the order the cards became visible, already limited
-        to the player's context span.
-    shoe_round: the round the current shoe was first dealt in; reshuffled: it was shuffled in the middle of that round.
-    """
-    def row(r, cards, after):
-        label = f"Round {r}" + (", this round so far" if r == rnd else "") + (", after the reshuffle" if after else "")
-        return f"{label} ({len(cards)} card{'s' if len(cards) != 1 else ''}): {' '.join(cards)}"
-
-    if span == "round":
-        return [f"Cards seen this round, in the order they appeared:\n{row(*rows[-1])}"] if rows else []
-    if reshuffled:
-        when = f"reshuffled during round {shoe_round} because the cards ran out"
-    elif shoe_round == rnd:
-        when = "shuffled just before this round"
-    else:
-        when = f"shuffled before round {shoe_round}"
-    lines = [f"Shoe: {shoe_size} cards, {when}."]
-    if not rows:
-        return lines + ["No cards have been seen since the shuffle."]
-    lines.append("Cards seen since the shuffle, in the order they appeared:")
-    lines += [row(*r) for r in rows]
-    lines.append(f"Total seen since the shuffle: {sum(len(r[1]) for r in rows)} of {shoe_size} cards.")
-    return lines
+# ---------- the blocks of a user message ----------
+def cards_lines(new) -> list[str]:
+    """new: [(label, [rank, ...])] in table order. The "New cards" part of a block; nothing if there are none."""
+    new = [(label, cards) for label, cards in new if cards]
+    if not new:
+        return []
+    width = max(len(label) for label, _ in new) + 1
+    return ["New cards:"] + [f"  {(label + ':').ljust(width)} {' '.join(cards)}" for label, cards in new]
 
 
-# ---------- the current request ----------
-def _only(legal) -> str:
-    return f"Reply with exactly one of these and nothing else: {', '.join(legal)}"
+def _options(legal) -> str:
+    return f"Options: {', '.join(legal)}"
 
 
-def bet_text(table, me: int, legal) -> str:
-    return "\n".join(["CURRENT DECISION: BET, before any card of this round is dealt",
-                      f"Round {table.round}. Your seat: {me}. Your money: {table.seats[me].bankroll}.",
-                      f"Place your bet. {_only(legal)}"])
+def bet_block(rnd: int, money: int, legal, seen=None, shoe_size=None) -> str:
+    lines = [f"ROUND {rnd}: BET", f"Your money: {money}"]
+    if seen is not None:
+        lines.append(f"Cards seen: {seen} of {shoe_size}")
+    return "\n".join(lines + [_options(legal)])
 
 
-def _own_hands(table, me: int, req) -> list[str]:
-    """The hand being asked about first; another hand of the same seat (after a split) is labelled as such."""
+def _own(table, me: int, req) -> list[str]:
+    """The hand being asked about as a total; another hand of the same seat (after a split) on its own line."""
     s = table.seats[me]
-    if len(s.hands) < 2:
-        return [f"Your hand: {describe(req.hand.cards)}, bet {req.hand.bet}."]
-    lines = [f"Your hand {req.hand_index + 1} of {len(s.hands)}, the one to decide now: {describe(req.hand.cards)}, bet {req.hand.bet}."]
+    lines = [f"Your total: {total_text(req.hand.cards)}"]
     for i, h in enumerate(s.hands):
         if i != req.hand_index:
-            lines.append(f"Your other hand ({i + 1}, {'finished' if h.done else 'not played yet'}, not part of this "
-                         f"decision): {describe(h.cards)}")
+            lines.append(f"Other hand: {total_text(h.cards)}, {'finished' if h.done else 'not played yet'}")
     return lines
 
 
-def play_text(table, me: int, req) -> str:
-    up = table.dealer[0][0]
-    peeked = " The dealer has checked and does not have blackjack." if VALUE[up] >= 10 else ""
-    return "\n".join(["CURRENT DECISION: PLAY YOUR HAND",
-                      f"Round {table.round}. Your seat: {me}. Your money: {table.seats[me].bankroll}.",
-                      *_own_hands(table, me, req),
-                      f"Dealer shows: {up}.{peeked}",
-                      f"Choose your play for this hand. {_only(req.legal)}"])
+def play_block(table, me: int, req, new, peeked=False) -> str:
+    n = len(table.seats[me].hands)
+    title = f"ROUND {table.round}: YOUR TURN" + (f", HAND {req.hand_index + 1} OF {n}" if n > 1 else "")
+    return "\n".join([title, *(["Dealer checked: no blackjack"] if peeked else []), *cards_lines(new),
+                      *_own(table, me, req), _options(req.legal)])
 
 
-def insurance_text(table, me: int, req) -> str:
+def insurance_block(table, me: int, req, new) -> str:
     cost = req.hand.bet // 2
-    return "\n".join(["CURRENT DECISION: INSURANCE, before the dealer checks for blackjack",
-                      f"Round {table.round}. Your seat: {me}. Your money: {table.seats[me].bankroll}.",
-                      *_own_hands(table, me, req),
-                      f"Dealer shows: {table.dealer[0][0]}.",
-                      f"Insurance costs {cost}. If the dealer has blackjack it pays {2 * cost}; if not, the {cost} is lost. "
-                      "Your main bet is settled separately.",
-                      f"Take insurance? {_only(req.legal)}"])
+    return "\n".join([f"ROUND {table.round}: INSURANCE", *cards_lines(new), *_own(table, me, req),
+                      f"Insurance costs {cost}. It pays {2 * cost} if the dealer has blackjack; otherwise the {cost} is lost.",
+                      _options(req.legal)])
 
 
-# ---------- how a round ended (table talk only, never part of a decision prompt) ----------
+def _hand_result(h) -> str:
+    bust = hand_value(h.cards)[0] > 21
+    return {"win": f"won {h.delta}", "blackjack": f"blackjack, won {h.delta}", "push": "push",
+            "lose": f"{'bust, ' if bust else ''}lost {-h.delta}"}.get(h.outcome, "no result")
+
+
+def end_block(table, me: int, new) -> str:
+    """How the round ended, for this seat only: the cards that were still to come, the dealer's total, its own result."""
+    s = table.seats[me]
+    dealer = table.dealer
+    lines = [f"ROUND {table.round}: END", *cards_lines(new)]
+    dealer_bj = len(dealer) == 2 and hand_value(dealer)[0] == 21
+    if len(dealer) >= 2 and not table.hole_hidden:
+        lines.append("Dealer: blackjack" if dealer_bj else f"Dealer total: {total_text(dealer)}")
+    if not s.hands:
+        lines.append("You: sat out")
+    elif len(s.hands) == 1:
+        lines.append(f"You: {_hand_result(s.hands[0])}")
+    else:
+        lines.append("You: " + "; ".join(f"hand {i + 1} {_hand_result(h)}" for i, h in enumerate(s.hands)))
+    if s.insurance:
+        lines.append(f"Insurance: won {2 * s.insurance}" if dealer_bj else f"Insurance: lost {s.insurance}")
+    return "\n".join(lines)
+
+
+def shoe_block(shoe_size: int, mid_round=None) -> str:
+    if mid_round:
+        return (f"NEW SHOE: {shoe_size} cards, shuffled in the middle of round {mid_round} because the cards ran out. "
+                "Cards from before this message no longer matter.")
+    return f"NEW SHOE: {shoe_size} cards"
+
+
+# ---------- how a round ended, in words (table talk only, never part of a decision prompt) ----------
 def _seat_label(n, me) -> str:
     return f"Seat {n} (you)" if n == me else f"Seat {n}"
 
@@ -197,11 +217,29 @@ def result_text(table, me: int, burned=None) -> str:
     return "\n".join(lines)
 
 
-def parse_choice(answer: str, legal) -> str | None:
-    """The answer, if the whole of it is one legal option; otherwise None.
+# ---------- reading the answer ----------
+def answer_line(answer: str) -> str:
+    """The first line of what the model wrote: the choice in brackets and its one sentence."""
+    lines = answer.strip().splitlines()
+    return lines[0].strip() if lines else ""
 
-    Only wrapping is forgiven: whitespace, capitals, quotes, markdown stars and a closing full stop
-    ("Stand.", "**100**"). A sentence that merely mentions an option is not an answer.
+
+def parse_choice(answer: str, legal) -> str | None:
+    """The legal option inside the first pair of square brackets, or None.
+
+    The choice comes first, so a line that was cut off at the answer cap still carries it.
+    Only capitals and spaces inside the brackets are forgiven.
     """
-    text = answer.strip(" \t\r\n*`\"'.!").casefold()
+    m = re.search(r"\[([^\[\]]*)\]", answer)
+    if not m:
+        return None
+    text = m.group(1).strip().casefold()
     return text if text in legal else None
+
+
+def stated_count(line: str) -> int | None:
+    """The running count a player wrote into its answer line, if it wrote one."""
+    m = re.search(r"running count(?:\s+(?:is|of|at|now))*\s*[:=]?\s*(?:about\s+)?([+\-−]?\s?\d+)", line, re.I)
+    if not m:
+        return None
+    return int(m.group(1).replace("−", "-").replace(" ", "").replace("+", ""))

@@ -460,11 +460,12 @@ Every card dealt face-up in the round must appear in what the player is shown by
 
 ### 9.4 Context span
 
-> **Superseded on 2026-12-02** (see `notes/llm-call-fixes.md`; first runs with it in `notes/llm-call-fixes-runs.md`). 9.3 to 9.5 below describe the first two conditions runs. Now:
-> - Every decision is a fresh prompt: system message plus one user message. Nothing is appended; old questions, answers and thinking are never replayed.
-> - The user message lists the cards seen, one row of ranks per round in the order they appeared (built from the `deal`, `reveal` and `burn` events), then the single current request with its options. shoe-span keeps the rows since the last shuffle, round-span only the current round. The round result text is kept for table talk only.
-> - The answer must be, as a whole, one legal option (only wrapping whitespace, capitals, quotes, stars and a closing full stop are forgiven). The answer cap is 32 tokens, whitespace included.
-> - A thought that reaches `max_think` ends the attempt without an answer (`model.force_close = true` restores the old forced close). After a cut-off thought, a cut-off answer or an invalid answer there is one answer-only call on the same inputs, then the fallback. Each attempt is logged in `llm.attempts` with its stop reasons; `llm.origin` says whether the executed choice came from the first attempt, the retry or the fallback.
+> **Superseded on 2026-12-03** (history: `notes/llm-call-fixes.md`, `notes/llm-call-fixes-runs.md`). 9.3 to 9.5 below describe the first two conditions runs. Now:
+> - The context is a conversation: system message, then one user message per request and the model's one-line answer. Thinking is never kept. The conversation is cleared on a shuffle (shoe-span) or at every round start (round-span).
+> - A user message is a block with a fixed layout: `ROUND n: BET`, `YOUR TURN`, `INSURANCE` or `END`. "New cards" lists only the cards that appeared since the previous message, seat by seat, so every card of the shoe is shown once. Other seats' decisions and results are not shown. The `END` block of a round arrives together with the next `BET` block.
+> - The answer is one line that starts with the choice in brackets, then one short sentence (for the coached seat: its running count), e.g. `[hit] Running count -1, 16 against a 9.` That line stays in the conversation and is the player's scratchpad. Generation stops at the line break or at `max_answer` (40).
+> - At `max_think` the runner inserts `</think>` and the model answers out of the interrupted thought. There is no retry: a line without a legal choice in brackets gets the fallback (minimum bet, stand, no) and is logged as a fault.
+> - Each decision logs the count the model wrote (`stated_count`) next to the real one (`running_count`); `sim/analyze.py` reports the difference.
 > - `model.presence_penalty` (thinking phase only) and `model.temperature` are per-session settings; sessions share weights but not sampling state.
 
 - **round-span**: at `round_start` the message list is reset to `[system]`. Within the round, each request is a new user message and the model's answer (without thinking) is appended as an assistant message.

@@ -10,11 +10,10 @@ batch_plays = true           # with several LLM seats: ask their first play of a
 [model]
 id = "Qwen/Qwen3-4B"         # any local Hugging Face causal LM
 quant = "4bit"               # "4bit" | "8bit" | "none"
-max_think = 512              # thinking tokens allowed per decision before the thought is cut off
-max_answer = 32              # answer tokens, whitespace included; an answer that reaches it is retried
+max_think = 512              # thinking tokens per decision; at the limit the thought is closed and the model answers
+max_answer = 40              # answer tokens for the one-line answer; the choice comes first, so a cut line still has it
 temperature = 0.6            # sampling: also top_k (20), top_p (0.95)
 presence_penalty = 0.5       # held against tokens already used in the current thought, so it does not loop; 0 = off
-force_close = false          # true = the first runs' behaviour: close a thought that ran out and take what follows
 
 # House rules. These defaults came out of the rules sweep (runs/sweep/results.md):
 # a perfect counter makes about +2.7% here, flat basic strategy about -0.5%.

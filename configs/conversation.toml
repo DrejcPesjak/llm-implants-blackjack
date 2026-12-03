@@ -1,0 +1,47 @@
+# Conversational prompts (one block per message, one-line answers kept as the player's notes):
+# a plain and a coached shoe-span LLM (batched) among three scripted players.
+name = "conversation"
+seed = 11
+rounds = 20
+
+[model]
+id = "Qwen/Qwen3-4B"
+quant = "4bit"
+max_think = 1024
+max_answer = 40
+temperature = 0.6
+presence_penalty = 0.5
+
+[rules]
+starting_bankroll = 1000000
+
+[[seat]]
+seat = 1
+kind = "basic"
+persona = "Granny Wren"
+
+[[seat]]
+seat = 2
+kind = "llm"
+condition = "plain"
+context_span = "shoe"
+persona = "Quentin II"
+
+[[seat]]
+seat = 3
+kind = "llm"
+condition = "coached"
+context_span = "shoe"
+persona = "Quentin III"
+
+[[seat]]
+seat = 4
+kind = "basic"
+persona = "Big Sal"
+
+[[seat]]
+seat = 5
+kind = "counter"
+sit_out = true
+deviations = true
+persona = "The Counter"

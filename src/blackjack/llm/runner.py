@@ -31,7 +31,7 @@ class Generation:
     #   framing        tokens the runner itself inserted to close a thought (close_on_budget); count towards neither
     #   tokens_out     everything produced: the above plus the <think> / </think> markers and the end-of-turn token
     think_stop: str = "disabled"   # disabled | skipped | natural_close | eos_before_close | thinking_budget_exhausted
-    answer_stop: str = "eos"       # eos | answer_budget_exhausted | not_started
+    answer_stop: str = "eos"       # eos | newline | answer_budget_exhausted | not_started
     answer_tokens: int = 0
     framing: int = 0
     answer_exact: str | None = None   # the answer exactly as decoded, before trimming
@@ -133,7 +133,7 @@ class Runner:
 
     @torch.no_grad()
     def _generate(self, texts: list[str], *, thinking=True, max_think=512, max_answer=32,
-                  implants=None, on_text=None, close_on_budget=False) -> list[Generation]:
+                  implants=None, on_text=None, close_on_budget=False, stop_at_newline=False) -> list[Generation]:
         """
         texts: fully formatted prompts, one per row.
         implants: optional list (one per row, None allowed) of objects following implant.Implant.
@@ -141,6 +141,8 @@ class Runner:
         close_on_budget: what happens to a thought that reaches max_think. False (default): the row stops there,
             without an answer, and the caller decides what to do. True (the behaviour of the first runs): the
             runner inserts the closing marker and the model answers out of the interrupted thought.
+        stop_at_newline: the answer is one line: a row is finished at the first line break after it has written
+            something (answer_stop "newline").
         """
         self.load()
         tok, model = self.tok, self.model
@@ -244,10 +246,16 @@ class Runner:
                         else:
                             continue
                     # answer phase
+                    if t == self.think_close and t is not None:
+                        continue                         # a second closing marker after a forced close is not answer text
+                    piece = tok.decode([t])
                     ans_ids[b].append(t)
                     if on_text:
-                        on_text(b, "answer", tok.decode([t]))
-                    if len(ans_ids[b]) >= max_answer:
+                        on_text(b, "answer", piece)
+                    if stop_at_newline and "\n" in piece and tok.decode(ans_ids[b], skip_special_tokens=True).strip():
+                        done[b] = True
+                        answer_stop[b] = "newline"
+                    elif len(ans_ids[b]) >= max_answer:
                         done[b] = True
                         answer_stop[b] = "answer_budget_exhausted"
                 if all(done):

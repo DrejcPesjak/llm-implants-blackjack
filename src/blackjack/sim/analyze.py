@@ -31,11 +31,13 @@ def norm(m: dict) -> dict:
     cut = bool(m.get("budget_hit"))
     origin = m.get("origin") or ("fallback" if m.get("fault") else "retry" if m.get("retries") else "first")
     stop = m.get("think_stop") or ("thinking_budget_exhausted" if cut else "natural_close" if m.get("think_tokens") else "disabled")
-    listed = re.findall(r"\((\d+) cards?\): ", m.get("prompt", "").rsplit("<|im_start|>user", 1)[-1])
-    new_prompt = "CURRENT DECISION" in m.get("prompt", "")
+    last_user = m.get("prompt", "").rsplit("<|im_start|>user", 1)[-1]
+    seen = re.findall(r"^Cards seen: (\d+) of \d+$", last_user, re.M)          # conversational prompts (bets only)
+    listed = seen[-1:] or re.findall(r"\((\d+) cards?\): ", last_user)          # one-prompt-per-decision logs
+    new_prompt = bool(seen) or "CURRENT DECISION" in m.get("prompt", "")
     return {**m, "cut": cut, "origin": origin, "think_stop": stop,
             "answer_stop": m.get("answer_stop"), "has_attempts": "attempts" in m,
-            "cards_listed": sum(map(int, listed)) if new_prompt else None,
+            "cards_listed": sum(map(int, listed)) if new_prompt and (listed or "CURRENT DECISION" in last_user) else None,
             "latency": m.get("latency_seconds", m.get("seconds"))}
 
 
@@ -219,9 +221,27 @@ def report(run: Run, plots: list[str]) -> str:
                                    for k in ("bet", "play", "insurance")])
         L += table(["choice from", "bets right", "plays right", "insurance right"], rows)
 
+        C = [d for d in ds if d["llm"].get("stated_count") is not None and d["llm"].get("running_count") is not None]
+        if C:
+            L += ["**The running count the model wrote in its answer line, against the real one**", ""]
+            rows = []
+            for kind in ("bet", "play", "insurance", "all"):
+                K = [d for d in ds if kind in ("all", d["kind"])]
+                G = [d for d in C if kind in ("all", d["kind"])]
+                if K:
+                    err = [abs(d["llm"]["stated_count"] - d["llm"]["running_count"]) for d in G]
+                    rows.append([kind, len(K), pct(len(G), len(K)), pct(sum(e == 0 for e in err), len(G)),
+                                 pct(sum(e <= 1 for e in err), len(G)), f"{sum(err) / len(err):.1f}" if err else "-",
+                                 max(err) if err else "-"])
+            L += table(["kind", "decisions", "wrote a count", "exactly right", "within 1", "mean error", "largest error"], rows)
+            fin_c = [d for d in C if not d["llm"]["cut"]]
+            cut_c = [d for d in C if d["llm"]["cut"]]
+            L += [f"Exactly right when the thought finished: {pct(sum(d['llm']['stated_count'] == d['llm']['running_count'] for d in fin_c), len(fin_c))}; "
+                  f"when it was cut off: {pct(sum(d['llm']['stated_count'] == d['llm']['running_count'] for d in cut_c), len(cut_c))}.", ""]
+
         bets = [d for d in ds if d["kind"] == "bet" and d["llm"]["cards_listed"] is not None]
         if bets:
-            L += ["**Bets: did the thought finish, by how many cards the prompt listed**", ""]
+            L += ["**Bets: did the thought finish, by how many cards had been seen in the shoe**", ""]
             rows = []
             for lo, hi in CARD_BINS:
                 G = [d for d in bets if lo <= d["llm"]["cards_listed"] <= hi]
@@ -411,11 +431,42 @@ def plot_cards(run: Run, plt, out) -> str | None:
         ax.set_yticks([0, 25, 50, 75, 100])
         ax.grid(axis="x", visible=False)
         ax.set_title(run.name(n), fontsize=9)
-        ax.set_xlabel("cards listed in the prompt")
+        ax.set_xlabel("cards seen in the shoe")
     axes[0][0].set_ylabel("thoughts that finished (%)")
-    fig.suptitle("Finished thoughts, by how many cards the model was shown (all decisions)", x=0.01, ha="left", fontsize=11, fontweight="bold")
+    fig.suptitle("Finished thoughts, by how many cards had been seen in the shoe", x=0.01, ha="left", fontsize=11, fontweight="bold")
     fig.tight_layout(rect=(0, 0, 1, 0.94))
     return _save(fig, plt, out, "finished_by_cards_listed.png")
+
+
+def plot_count(run: Run, plt, out) -> str | None:
+    """The running count the model wrote in each answer line against the real one, decision by decision."""
+    seats = [n for n in run.llm_seats if any(d["llm"] and d["llm"].get("stated_count") is not None for d in run.decisions[n])]
+    if not seats:
+        return None
+    fig, axes = plt.subplots(len(seats), 1, figsize=(9.5, 2.6 * len(seats) + 0.9), sharex=True, squeeze=False)
+    for ax, n in zip(axes[:, 0], seats):
+        ds = [d for d in run.decisions[n] if d["llm"] and d["llm"].get("running_count") is not None]
+        per, seen, xs = Counter(d["round"] for d in ds), Counter(), []
+        for d in ds:
+            xs.append(d["round"] + seen[d["round"]] / (per[d["round"]] + 1))
+            seen[d["round"]] += 1
+        for r in run.shuffle_rounds:
+            ax.axvline(r - 0.12, color=AXIS, linewidth=0.8, linestyle=(0, (3, 3)), zorder=1)
+        ax.plot(xs, [d["llm"]["running_count"] for d in ds], color=INK2, linewidth=2, drawstyle="steps-post",
+                label="real running count", zorder=2)
+        for cut in (False, True):
+            idx = [i for i, d in enumerate(ds) if d["llm"]["cut"] == cut and d["llm"].get("stated_count") is not None]
+            _marks(ax, [xs[i] for i in idx], [ds[i]["llm"]["stated_count"] for i in idx], cut,
+                   "model's count, thought cut off" if cut else "model's count, thought finished")
+        G = [d for d in ds if d["llm"].get("stated_count") is not None]
+        right = sum(d["llm"]["stated_count"] == d["llm"]["running_count"] for d in G)
+        ax.set_title(f"{run.name(n)}: {right} of {len(G)} written counts exactly right ({len(ds) - len(G)} answers without a count)", fontsize=9)
+        ax.set_ylabel("running count")
+    axes[-1, 0].set_xlabel("round (dashed lines: a new shoe starts)")
+    _legend(fig, axes[0, 0])
+    fig.suptitle("The count the model keeps", x=0.01, ha="left", fontsize=11, fontweight="bold")
+    fig.tight_layout(rect=(0, 0, 1, 0.94))
+    return _save(fig, plt, out, "count_tracking.png")
 
 
 def plot_net(run: Run, plt, out) -> str | None:
@@ -467,7 +518,7 @@ def analyze(path) -> Path:
         print("matplotlib is not installed: writing the report without plots", file=sys.stderr)
     else:
         _style(plt)
-        plots = [p for p in (f(run, plt, out) for f in (plot_bets, plot_choices, plot_thinking, plot_cards, plot_net)) if p]
+        plots = [p for p in (f(run, plt, out) for f in (plot_bets, plot_count, plot_choices, plot_thinking, plot_cards, plot_net)) if p]
     (out / "report.md").write_text(report(run, plots))
     return out
 
