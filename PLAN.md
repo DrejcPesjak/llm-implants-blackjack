@@ -460,6 +460,13 @@ Every card dealt face-up in the round must appear in what the player is shown by
 
 ### 9.4 Context span
 
+> **Superseded on 2026-12-02** (see `notes/llm-call-fixes.md`; first runs with it in `notes/llm-call-fixes-runs.md`). 9.3 to 9.5 below describe the first two conditions runs. Now:
+> - Every decision is a fresh prompt: system message plus one user message. Nothing is appended; old questions, answers and thinking are never replayed.
+> - The user message lists the cards seen, one row of ranks per round in the order they appeared (built from the `deal`, `reveal` and `burn` events), then the single current request with its options. shoe-span keeps the rows since the last shuffle, round-span only the current round. The round result text is kept for table talk only.
+> - The answer must be, as a whole, one legal option (only wrapping whitespace, capitals, quotes, stars and a closing full stop are forgiven). The answer cap is 32 tokens, whitespace included.
+> - A thought that reaches `max_think` ends the attempt without an answer (`model.force_close = true` restores the old forced close). After a cut-off thought, a cut-off answer or an invalid answer there is one answer-only call on the same inputs, then the fallback. Each attempt is logged in `llm.attempts` with its stop reasons; `llm.origin` says whether the executed choice came from the first attempt, the retry or the fallback.
+> - `model.presence_penalty` (thinking phase only) and `model.temperature` are per-session settings; sessions share weights but not sampling state.
+
 - **round-span**: at `round_start` the message list is reset to `[system]`. Within the round, each request is a new user message and the model's answer (without thinking) is appended as an assistant message.
 - **shoe-span**: the message list is reset only on `shuffle`. Otherwise identical. Past assistant messages contain only the final answer; thinking is dropped (this is also what the Qwen3 chat template intends for multi-turn use).
 - Because the context only grows by appending, keep each LLM seat's `past_key_values` between calls when not batching across seats, or simply re-encode every time at first and optimise later if the measurements say it matters. A 6-deck shoe is about 40-50 rounds; estimate and log the shoe-span context length (expect several thousand tokens by the end of a shoe, well within Qwen3's window).

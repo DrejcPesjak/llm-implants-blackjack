@@ -24,14 +24,33 @@ class Generation:
     seconds: float
     budget_hit: bool = False     # thinking was cut off at max_think
     forced: int = 0              # tokens dictated by an implant
+    # How the call ended. Token accounting:
+    #   think_tokens   tokens between <think> and </think> (sampled or implant-forced); these count towards max_think
+    #   answer_tokens  every token after the thinking, whitespace included, up to the end-of-turn token;
+    #                  these count towards max_answer
+    #   framing        tokens the runner itself inserted to close a thought (close_on_budget); count towards neither
+    #   tokens_out     everything produced: the above plus the <think> / </think> markers and the end-of-turn token
+    think_stop: str = "disabled"   # disabled | skipped | natural_close | eos_before_close | thinking_budget_exhausted
+    answer_stop: str = "eos"       # eos | answer_budget_exhausted | not_started
+    answer_tokens: int = 0
+    framing: int = 0
+    answer_exact: str | None = None   # the answer exactly as decoded, before trimming
+
+
+_WEIGHTS: dict = {}     # (model id, quant, device) -> (model, tokenizer): loaded once, shared by every Runner
 
 
 class Runner:
+    """Sampling settings and the random stream belong to one Runner; the weights are shared between them."""
+
     def __init__(self, model_id="Qwen/Qwen3-4B", quant="4bit", device=None, seed=0,
-                 temperature=0.6, top_k=20, top_p=0.95, **_):
+                 temperature=0.6, top_k=20, top_p=0.95, presence_penalty=0.0, **_):
         self.model_id, self.quant = model_id, quant
         self.device = device or ("cuda" if torch.cuda.is_available() else "cpu")
         self.temperature, self.top_k, self.top_p = temperature, top_k, top_p
+        # subtracted from the logit of every token already sampled in the current thought (thinking phase only):
+        # the lever against a thought that repeats one sentence until the budget runs out
+        self.presence_penalty = presence_penalty
         self.seed = seed
         self.model = self.tok = None
 
@@ -39,10 +58,25 @@ class Runner:
     def load(self):
         if self.model is not None:
             return self
+        key = (self.model_id, self.quant, self.device)
+        if key not in _WEIGHTS:
+            _WEIGHTS[key] = self._load_weights()
+        self.model, self.tok = _WEIGHTS[key]
+        vocab = self.tok.get_vocab()
+        self.think_open = vocab.get("<think>")
+        self.think_close = vocab.get("</think>")
+        self.close_ids = self.tok.encode("\n</think>\n\n", add_special_tokens=False) if self.think_close is not None else []
+        eos = self.model.generation_config.eos_token_id
+        self.eos_ids = set(eos if isinstance(eos, (list, tuple)) else [eos]) | {self.tok.eos_token_id}
+        self.eos_ids.discard(None)
+        self.gen = torch.Generator(device=self.model.device).manual_seed(self.seed)
+        return self
+
+    def _load_weights(self):
         from transformers import AutoModelForCausalLM, AutoTokenizer, BitsAndBytesConfig
-        self.tok = AutoTokenizer.from_pretrained(self.model_id, local_files_only=True, padding_side="left")
-        if self.tok.pad_token_id is None:
-            self.tok.pad_token = self.tok.eos_token
+        tok = AutoTokenizer.from_pretrained(self.model_id, local_files_only=True, padding_side="left")
+        if tok.pad_token_id is None:
+            tok.pad_token = tok.eos_token
         kw = {"local_files_only": True}
         if self.quant in ("4bit", "8bit") and self.device != "cpu":
             kw["quantization_config"] = (
@@ -53,16 +87,7 @@ class Runner:
         elif self.device != "cpu":
             kw["dtype"] = torch.bfloat16
             kw["device_map"] = {"": 0}
-        self.model = AutoModelForCausalLM.from_pretrained(self.model_id, **kw).eval()
-        vocab = self.tok.get_vocab()
-        self.think_open = vocab.get("<think>")
-        self.think_close = vocab.get("</think>")
-        self.close_ids = self.tok.encode("\n</think>\n\n", add_special_tokens=False) if self.think_close is not None else []
-        eos = self.model.generation_config.eos_token_id
-        self.eos_ids = set(eos if isinstance(eos, (list, tuple)) else [eos]) | {self.tok.eos_token_id}
-        self.eos_ids.discard(None)
-        self.gen = torch.Generator(device=self.model.device).manual_seed(self.seed)
-        return self
+        return AutoModelForCausalLM.from_pretrained(self.model_id, **kw).eval(), tok
 
     @property
     def blocks(self):
@@ -107,12 +132,15 @@ class Runner:
             return self._generate(texts, **kw)
 
     @torch.no_grad()
-    def _generate(self, texts: list[str], *, thinking=True, max_think=512, max_answer=12,
-                  implants=None, on_text=None) -> list[Generation]:
+    def _generate(self, texts: list[str], *, thinking=True, max_think=512, max_answer=32,
+                  implants=None, on_text=None, close_on_budget=False) -> list[Generation]:
         """
         texts: fully formatted prompts, one per row.
         implants: optional list (one per row, None allowed) of objects following implant.Implant.
         on_text: optional callable(row, phase, text) called for every generated token.
+        close_on_budget: what happens to a thought that reaches max_think. False (default): the row stops there,
+            without an answer, and the caller decides what to do. True (the behaviour of the first runs): the
+            runner inserts the closing marker and the model answers out of the interrupted thought.
         """
         self.load()
         tok, model = self.tok, self.model
@@ -129,9 +157,14 @@ class Runner:
         think_ids = [[] for _ in range(B)]
         ans_ids = [[] for _ in range(B)]
         gen_ids = [[] for _ in range(B)]
-        queue = [[] for _ in range(B)]            # tokens forced by the thinking budget
-        n_think, n_ans, n_forced = [0] * B, [0] * B, [0] * B
+        queue = [[] for _ in range(B)]            # framing tokens the runner inserts to close a thought
+        n_think, n_forced, n_framing = [0] * B, [0] * B, [0] * B
         budget_hit = [False] * B
+        think_stop = ["" if can_think else "disabled"] * B
+        answer_stop = ["not_started"] * B
+        # tokens each row has used in its current thought, for the presence penalty
+        used = (torch.zeros(B, model.get_output_embeddings().weight.shape[0], dtype=torch.bool, device=model.device)
+                if can_think and self.presence_penalty else None)
 
         # hook the residual stream for rows that carry an implant
         ctx = {"ids": ids, "mask": mask.bool(), "phase": ["prompt"] * B}
@@ -153,14 +186,18 @@ class Runner:
             out = model(input_ids=ids, attention_mask=mask, use_cache=True)
             step = 0
             while True:
-                nxt = self._sample(out.logits[:, -1])
+                logits = out.logits[:, -1]
+                if used is not None:
+                    live = torch.tensor([ph == "thinking" and not d for ph, d in zip(phase, done)], device=logits.device)
+                    logits = logits.float() - self.presence_penalty * (used & live[:, None])
+                nxt = self._sample(logits)
                 for b in range(B):
                     if done[b]:
                         nxt[b] = tok.pad_token_id
                         continue
-                    forced = None
+                    forced, framed = None, False
                     if queue[b]:
-                        forced = queue[b].pop(0)
+                        forced, framed = queue[b].pop(0), True
                     elif implants[b] is not None:
                         forced = implants[b].force_token(phase[b], gen_ids[b])
                         if forced is not None:
@@ -169,35 +206,50 @@ class Runner:
                         nxt[b] = forced
                     t = int(nxt[b])
                     gen_ids[b].append(t)
+                    if framed:                           # the runner's own closing marker: neither thought nor answer
+                        n_framing[b] += 1
+                        if t == self.think_close:
+                            phase[b] = "answer"
+                        continue
                     if t in self.eos_ids:
                         done[b] = True
+                        if phase[b] == "thinking":
+                            think_stop[b] = "eos_before_close"
+                        else:
+                            answer_stop[b] = "eos"
                         continue
                     if phase[b] == "thinking":
-                        if step == 0 and t != self.think_open and not queue[b]:
+                        if step == 0 and t != self.think_open:
                             phase[b] = "answer"          # the model skipped thinking altogether
+                            think_stop[b] = "skipped"
                         elif t == self.think_close:
                             phase[b] = "answer"
+                            think_stop[b] = "natural_close"
                             continue
                         elif t != self.think_open:
                             think_ids[b].append(t)
                             n_think[b] += 1
+                            if used is not None:
+                                used[b, t] = True
                             if on_text:
                                 on_text(b, "thinking", tok.decode([t]))
-                            if n_think[b] >= max_think and not queue[b] and not budget_hit[b]:
+                            if n_think[b] >= max_think:
                                 budget_hit[b] = True
-                                queue[b] = list(self.close_ids)
+                                think_stop[b] = "thinking_budget_exhausted"
+                                if close_on_budget:
+                                    queue[b] = list(self.close_ids)
+                                else:
+                                    done[b] = True
                             continue
                         else:
                             continue
                     # answer phase
-                    piece = tok.decode([t])
                     ans_ids[b].append(t)
-                    if piece.strip():
-                        n_ans[b] += 1
                     if on_text:
-                        on_text(b, "answer", piece)
-                    if n_ans[b] >= max_answer:
+                        on_text(b, "answer", tok.decode([t]))
+                    if len(ans_ids[b]) >= max_answer:
                         done[b] = True
+                        answer_stop[b] = "answer_budget_exhausted"
                 if all(done):
                     break
                 step += 1
@@ -211,20 +263,17 @@ class Runner:
                 h.remove()
 
         dt = time.time() - t0
+        answers = [tok.decode(ans_ids[b], skip_special_tokens=True) for b in range(B)]
         return [Generation(thinking=tok.decode(think_ids[b], skip_special_tokens=True).strip(),
-                           answer=tok.decode(ans_ids[b], skip_special_tokens=True).strip(),
+                           answer=answers[b].strip(), answer_exact=answers[b],
                            tokens_in=n_in[b], tokens_out=len(gen_ids[b]), think_tokens=n_think[b],
-                           seconds=dt, budget_hit=budget_hit[b], forced=n_forced[b]) for b in range(B)]
-
-
-_RUNNERS: dict = {}
+                           seconds=dt, budget_hit=budget_hit[b], forced=n_forced[b],
+                           think_stop=think_stop[b], answer_stop=answer_stop[b],
+                           answer_tokens=len(ans_ids[b]), framing=n_framing[b]) for b in range(B)]
 
 
 def get_runner(model_cfg: dict | None = None) -> Runner:
-    """One runner per distinct model config; every LLM seat shares it."""
+    """A runner for one session: its own sampling settings and random stream, on weights shared with every other."""
     cfg = dict(model_cfg or {})
-    key = (cfg.get("id", "Qwen/Qwen3-4B"), cfg.get("quant", "4bit"), cfg.get("device"))
-    if key not in _RUNNERS:
-        _RUNNERS[key] = Runner(model_id=key[0], quant=key[1], device=key[2],
-                               **{k: cfg[k] for k in ("seed", "temperature", "top_k", "top_p") if k in cfg})
-    return _RUNNERS[key]
+    return Runner(model_id=cfg.get("id", "Qwen/Qwen3-4B"), quant=cfg.get("quant", "4bit"), device=cfg.get("device"),
+                  **{k: cfg[k] for k in ("seed", "temperature", "top_k", "top_p", "presence_penalty") if k in cfg})

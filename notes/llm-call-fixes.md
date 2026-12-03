@@ -1,0 +1,100 @@
+# LLM call fixes
+
+> **Status, 2026-12-02.** Sections 1 and 2 are implemented, with one deviation: the parser forgives a closing full stop and capitals (`Stand.` passes). The replay harness (section 3) and section 4 are not. The first two runs with the changes are written up in [llm-call-fixes-runs.md](llm-call-fixes-runs.md).
+
+This is an implementation handoff for the blackjack test bed. The goal is to give the model a clean view of the current decision, let it generate its own answer, and measure where it succeeds or fails. Implement in the order below. Use the existing Qwen3-4B 4-bit model as the reference. Keep decision calls observational in the plain and coached conditions so the model still has to do the counting itself.
+
+## Evidence to reproduce
+
+Local logs live under `runs/` and are git-ignored. Paths and line numbers below refer to JSONL lines. See [the trace audit](../RESULTS.md#5-llm-trace-audit) for more examples. If the logs are absent, implement and test the behavior with scripted fixtures, and mark the comparison with the saved traces as pending.
+
+| Case | What the log shows |
+| --- | --- |
+| [Run B, round 7, seat 3](../runs/20261202-004947-conditions-think1024/events.jsonl#L245) | A new shoe. The model repeatedly rechecks that zero is above −1 and its thinking concludes `100`. The thinking ends naturally after 334 tokens. Its raw answer says “The cards are new, so the running count is 0.” The parser extracts `0`, accepts it, and the seat sits out. The saved answer re-tokenizes to 12 nonblank Qwen tokens, which matches the old cap. The log lacks an answer stop reason. |
+| [Run B, round 8, seat 3](../runs/20261202-004947-conditions-think1024/events.jsonl#L281) | The prompt replays the round 7 bet request and the committed `0`, then includes the result and the round 8 bet request. Qwen correctly reconstructs the running count of −2 from the 13 ranks, attributes Seat 1's and Seat 5's wins to itself, then starts recounting the cards to work out decks remaining and hits the thinking cap. Seat 3's actual bankroll stayed at 1,000,200. The retry returns `0`. |
+| [Run A, round 15, seat 3](../runs/20261201-224341-conditions/events.jsonl#L537) | The runner forces thinking to close. The first answer ends at `bet 160` and the retry returns `1600`. The saved first answer re-tokenizes to 12 nonblank tokens. |
+| [Run B, round 23, seat 3](../runs/20261202-004947-conditions-think1024/events.jsonl#L824) and [Run A, split hand](../runs/20261201-224341-conditions/events.jsonl#L1502) | The model answers `stand` to a bet request in the first case. In the split-hand case it discusses both hands and reasons from an older total instead of the active hand's total. |
+
+The initial two-deck shoe had 104 cards. At the end of round 6, 87 had been dealt and 17 remained. The threshold was 78 cards, and the engine checks it at the next round boundary. The shuffle before round 7 reset the shoe history and count. Round 7 started with 104 cards and zero seen. The bankroll carried over. Preserve this division between shoe state and session state. [End of round 6 and shuffle](../runs/20261202-004947-conditions-think1024/events.jsonl#L240) · [Engine](../src/blackjack/engine.py)
+
+## 1. Validate the entire answer and record how each call ended
+
+Start in [prompts.py](../src/blackjack/llm/prompts.py), [runner.py](../src/blackjack/llm/runner.py), and [llm_player.py](../src/blackjack/players/llm_player.py).
+
+- Replace the live decision parser with exact membership in `req.legal` after trimming surrounding whitespace. Accept `100\n` and ` stand ` when their trimmed values are legal. Reject `The running count is 0.`, `I would not double.`, `bet 160`, `$1,600`, `Stand.`, and any choice that is absent from the current legal list. Use the spelling shown in the request. Retain the old parser only in the replay comparison if needed to reproduce historical behavior.
+- Keep the model's final answer free to generate. The interface asks for one legal value or action, using the existing literal choices. Use no JSON enforcement, candidate scoring, token masking, last-token extraction, or one-token final-answer limit. The current tokenizer uses three tokens for `100` and four for `1600`.
+- At the same starting thinking budget, compare the historical 12-nonblank-token answer cap against a diagnostic cap of 32 generated answer tokens. The new hard answer cap counts whitespace as well. Label this accounting change in comparisons. Log output and stop reason so a complete-looking sentence at the cap is visible as a capped answer. A valid-looking prefix at an answer cap still needs a retry, since it may be the start of another value.
+- Record a per-row generation outcome. Use a thinking stop reason such as `disabled`, `skipped`, `natural_close`, `eos_before_close`, or `thinking_budget_exhausted`, and an answer stop reason such as `eos`, `answer_budget_exhausted`, or `not_started`. Distinguish the sampled thinking and answer tokens, the overall sampled token count, and any runner-inserted framing or implant overrides. Define exactly which tokens count toward each budget. Retain exact decoded text for diagnostics even when parsing uses trimmed text.
+- On the new live path, let Qwen close thinking naturally until its configured ceiling. When that ceiling hits, end that row's attempt and record the cutoff. The baseline runner currently inserts `</think>` and continues from the interrupted reasoning. Keep that behavior available only as needed for a historical comparison. Its inserted newline counted as thinking in the old metrics, yielding 513 or 1,025 logged tokens. Keep the distinction between runner framing and the implant `forced` counter if the old mode is used.
+- On a thinking cutoff, invalid first answer, or answer cutoff, make at most one fresh answer-only call. Render the original decision inputs and the same exact-choice instruction using the model's non-thinking template. Leave the failed output and thinking out of that call. If the retry fails, use the existing minimum-bet, stand, or no fallback. Preserve valid engine actions and identify the origin of the executed choice as first attempt, retry, or fallback. This retry follows the existing no-implant behavior. A later stateful implant will need an explicit policy before it can consume a replayed prompt.
+- Log the exact prompt, mode, raw answer, validation result, stop reasons, generated token counts, and wall time for each attempt. Record the executed choice and any fallback separately. Keep [the Inspector](../web/js/inspector.js) and [metrics](../src/blackjack/sim/metrics.py) able to read older logs with `answer_raw`, `parsed`, `budget_hit`, and `retries`. For new logs, use per-attempt fields when available. Report batch wall time and end-to-end decision latency explicitly. The current batch time divided by the row count is an amortized figure.
+
+Keep the manual generation loop, KV cache, row-specific stream callbacks, and the [implant hooks](../src/blackjack/llm/implant.py). Test mixed batches in which one row stops early and another continues. If a separate wall-time limit becomes useful, give it a distinct stop reason. A fixed token ceiling can interrupt a thought at any point. A later soft-limit experiment can add a bounded grace period, but punctuation alone cannot indicate that the model has reached a decision.
+
+## 2. Build the prompt from the current request and public observations
+
+Replace the live use of accumulated user/assistant exchanges in [LLMPlayer](../src/blackjack/players/llm_player.py) with a fresh render per decision. Keep the tokenizer's native chat template. Put stable house rules in the system message. Make the current user message contain the relevant observations, one current request, and the exact output instruction. The experiment log and Inspector can still display original prompts, actions, and thinking.
+
+### Observation history
+
+- Derive a rank ledger from public events in event order. Add one rank from each face-up `deal`, one from a dealer `reveal`, and the ranks from explicit `burn` events under the engine's existing visibility convention. Skip the face-down deal, and count the dealer hole card when revealed. Use event identity or exactly-once event processing, never rank equality, because repeated ranks represent different cards. A split moves cards already dealt. Only its new deal events add observations.
+- Group ranks by round. Show one row per completed round and a separate row for any observations in the current round available before the decision. For `shoe` span, keep observations since the most recent shuffle. For `round` span, keep observations from the current round only and label their scope. Clear the appropriate ledger at shuffle or round start. A mid-round shuffle clears the ledger immediately so the old and new segments stay distinct. Follow engine visibility at the time events are emitted. Keep a test for a late reveal around a shuffle.
+- Preserve the shoe-start round as a fact. The normal shuffle event is emitted before `round_start` and its round number is still the previous round. For a mid-round shuffle use the current round. Take the shoe size from public setup or shuffle information. If the prompt includes a cards-observed total, derive it from the visible ledger and label it accordingly. Keep hidden running count, true count, and unrevealed ranks out of the plain and coached decision inputs. Inspectors and offline scorers may still use the ground truth.
+- Omit old questions, executed bets, other seats' payouts, and repeated hand snapshots from the card ledger. For play, the active hand and upcard can repeat ranks from the ledger because they identify the decision being made. Tell the coached model to count ranks only from the observation rows. Keep result text for the separate table-talk call.
+
+### Decision formatting
+
+A round 8 bet prompt can use the following shape. The ranks in this illustration are grouped by hand for readability. The implementation should use the chronological order from the event stream.
+
+```text
+Shoe started in round 7. Starting shoe size 104 cards.
+Round 7 exposed ranks (13 cards): 9 8 Q A K 5 2 6 A T 2 A 7
+
+CURRENT DECISION — BET BEFORE THE DEAL
+Round 8
+Your seat: 3
+Your bankroll: 1000200
+Place your bet. Reply with exactly one of these values and nothing else: 0, 100, 200, 400, 800, 1600
+```
+
+- For `PLAY`, show the active hand first with hand index, cards, total, soft status, wager, and the dealer upcard. Include the public dealer peek result if already available. If including another hand is necessary, label its owner and whether it is complete. For `INSURANCE`, say it precedes the peek and give the cost, the distinct 2:1 profit payout, and the legal responses. Read current decision data from the request/table snapshot before actions advance the engine. Preserve the visibility semantics of first-play batching.
+- Make house rules reflect the engine configuration. State that face cards are worth ten and aces count as one or eleven. In the coached prompt, define the betting ladder using the exact [reference counter](../src/blackjack/players/reference_counter.py) mapping. First sit out at raw true count ≤ −1 if `0` is legal. Otherwise use the positive legal ladder with zero-based index `clamp(floor(true_count) - 1, 0, len(ladder) - 1)`. Explain the steps or render disjoint ranges using the actual legal ladder. Keep insurance at true count ≥ +3. Verify boundaries and gaps for shortened ladders. Supply rules and evidence here, and have the model calculate the result.
+- Remove “keep your thinking short” in a prompt ablation. The existing system prompt already asks for an exact option, so the logged prose could have another cause. The new wording should put the exact output instruction beside the current decision even when comparing the short-thinking instruction on and off.
+
+## 3. Replay identical decisions before changing the model
+
+Create a small offline replay entry point under `src/blackjack/sim/` or an equivalent test fixture driver. Its unit of work is an immutable decision snapshot containing rules, phase, round, seat, legal options, visible observations, and any pre-decision hand/peek facts. Store the saved formatted prompt and reference outputs separately. Derive compact prompts from the same snapshot with production prompt builders. In tests, capture snapshots from the normal request path before the engine advances. Historical lines can supply original prompts and known observations. If a field cannot be recovered, use a fixture with that field or omit the case from that comparison. Evaluated answers must never change later snapshots.
+
+1. Reproduce the historical failure cases, then compare the old transcript with the compact prompt under the same model, thinking mode, validation, and token settings. Hold the instruction placement and wording steady for the context comparison where possible. If comparing a combined prompt change, label it accordingly. Include a fresh-shoe bet, mid-shoe bets with varied true counts, a split hand, and pre-peek insurance.
+2. On the compact prompt, compare thinking on and off from the first call. Compare 1,024 against 2,048 and 4,096 thinking tokens on a small subset and report natural completion, answer quality, and latency. The current 512 and 1,024 settings are application caps. The documented native 32K model window and the GPU's memory budget are separate constraints. On the reported 8 GB GPU, one 32K row would use about 4.5 GiB just for an unquantized 16-bit KV cache, and three such rows about 13.5 GiB. This is an estimate using the cached model configuration. Record peak memory if a GPU is available. The logged rate of about 22 generated tokens/s makes full-length generation expensive. [Recorded timings](../RESULTS.md#run-a-against-run-b) · [Qwen model card](https://huggingface.co/Qwen/Qwen3-4B#processing-long-texts)
+3. Test temperature and a thinking-phase presence penalty separately, using several seeds on the same fixtures. Reuse the current temperature, top-k, and top-p as the control. Apply a presence penalty to tokens already sampled in the current attempt's thinking phase, before top-k and top-p. Exclude prompt and framing tokens and leave answer sampling alone in this comparison. Report repeat frequency or a repeatable text measure alongside accuracy and duration. Fix [the runner cache](../src/blackjack/llm/runner.py) so an earlier session's temperature or random stream cannot silently override the requested run settings. Prefer sharing the weights while isolating sampling state per run. Fresh processes are an acceptable baseline isolation strategy for the first replay.
+4. Save the prompt, configuration, seed, first-attempt validity, strategy agreement, stop reasons, retry/fallback rates, generated tokens, and wall time. Report coached bet agreement against the reference ramp, play agreement against basic strategy, and insurance agreement against the chosen reference rule. Score a reported running count only when a variant explicitly returns one or the trace states it clearly. Keep missing or ambiguous counts separate. A correct wager alone does not establish a correct count.
+
+## 4. Try additional memory or a different model after the baseline
+
+- If the compact history still leads to recounting or drift, compare an optional model-written scratchpad with it. Store a per-shoe running count and a cursor identifying which public card events it covers. Send only newly exposed ranks since that cursor plus the current decision. Ask for the updated scratchpad and one decision using a documented plain-text format. Validate both parts and advance the cursor only when the update is accepted so a retry cannot apply events twice. Reset both on shuffle. Keep raw `<think>` out of this variant. Compare count error at each update and report drift. Give an engine-calculated count only in a separately labeled control to distinguish counting errors from policy errors. [Qwen guidance on conversation history](https://huggingface.co/Qwen/Qwen3-4B#best-practices)
+- Once the harness is stable, compare candidate Qwen3.5 and Gemma 4 models on the same snapshots if suitable checkpoints fit the hardware. Use each checkpoint's native chat template and verify its answer/thinking boundary with a smoke test. The current runner assumes the initial Qwen3-4B thinking-marker convention. Keep the old host and its results as a comparison point, especially if downstream implant work depends on its tokenizer and layer layout.
+
+## Verification before calling the implementation done
+
+- Add focused coverage in `tests/test_llm.py` or adjacent tests for strict parsing, all stop outcomes, fresh retries, fallback, old-log rendering/metrics compatibility, batching, and preserved implant behavior.
+- Verify with scripted events that the prompt counts all public observations once, including identical ranks, splits, reveals, burns, and shuffles. Cover round 7's fresh shoe, round 8's 13 observations, a mid-round shuffle, and a sit-out. Check that the prior bet question, its answer, other payouts, and any unrevealed information are absent from the compact prompt.
+- Verify play versus insurance prompt timing, active hand selection, and coached ramp boundaries against the reference player with the same legal options.
+- Run the repo tests with `PYTHONPATH=src .venv/bin/python -m pytest`. Smoke-test the CLI or web path with new logs and one saved older replay. Run the fixed-decision replay when the local checkpoint and GPU are available, and report configuration and results. The handoff itself does not include new benchmark results.
+
+
+
+---
+raw q&a
+
+ why does in round 7 qwen cycle same 1 sentence in while thinking? -> need different hyperparam settings. temp and repeat
+ why does it answer with a sentence, instead of the bet number? -> sys prompt say "keep thinking short" , which qwen might interpret as, "also provide reasoning in the output final answer" , should probably be "answer with only 1 word"
+  if its round 7 , where is all the previous context? -> (our code cuts it out, as it doesnt matter, as deck is shuffled??) , its probably for the best, as its not needed for card counting, and chance of confusing the model with longer context might just go up
+  is it good that we (in "next round") in the user prompt also "the cards just been shuffled" "round 7. your money 1000200. Place your bet. ... round 8. your money: 1000200..." -> no. describing each round as "current state" def confuses the model . scrape only "round x results"
+   does qwen confuse other players ("seat") with its own? -> yes. we should probably make it very clear (even though it doesnt matter)
+   should we have an explicit cross rounds scratchpad for the llm? -> very likely, if all other things fail. (and if it doesnt get any of its prev thoughts) - (although this is like a person in casino writing actual things onto a paper - will definitely be thrown out)
+    should we switch qwen3 for some other llm? -> yes, but not before fixing other cruical problems here (qwen3.5, or gemma4)
+    are we cutting llm answer too fast (should we allow it longer and parser more complex or just picking the last token - or short 1 token limited )? -> yes, but we should not json format enforce, not even valid token max prob selecting. but let the model itself answer with only the decision token (or scratchpad + 1 decision token) (not exactly 1 token, as 1600$ is probably two-three tokens)
+    is "place your bet" too soft of an instruction? -> yes (should be closer to "place your bet, answer with one word, explicitly strictly one of these: 0, 100, 200 ...)"
+     should previous cot (<thinking>) tokens be put into context of next round call of the llm? -> (imo yes. but apparently not for this qwen model)
+     is qwen recalculating / trying to figure out events that have already happened? -> yes, "dealer shows 3 ... dealer 3 6 3 3 8" probably confuses the model

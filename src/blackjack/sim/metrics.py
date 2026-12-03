@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import json
 import sys
-from collections import defaultdict
+from collections import Counter, defaultdict
 from math import floor, sqrt
 from pathlib import Path
 
@@ -51,7 +51,7 @@ def compute(events: list[dict]) -> dict:
             S[e["seat"]]["round_net"][e["round"]] += e["delta"]
         elif t == "insurance":
             S[e["seat"]]["ins"].append((e["taken"], e["hidden"]["true_count"]))
-        elif t == "decision":
+        elif t == "decision" and "cards" in e:      # the very first logs did not record the hand
             m = S[e["seat"]]
             m["plays"] += 1
             m["basic"] += e["choice"] == basic_play(e["cards"], VALUE[e["up"][0]], tuple(e["legal"]))
@@ -86,6 +86,13 @@ def compute(events: list[dict]) -> dict:
                       "mean_think_tokens": sum(x["think_tokens"] for x in L) / len(L),
                       "mean_seconds": sum(x["seconds"] for x in L) / len(L),
                       "max_tokens_in": max(x["tokens_in"] for x in L)})
+            N = [x for x in L if "origin" in x]      # logs written since every attempt is recorded
+            if N:
+                first = [x["attempts"][0] for x in N]
+                r.update({"origin": {k: sum(1 for x in N if x["origin"] == k) for k in ("first", "retry", "fallback")},
+                          "think_stops": dict(Counter(a["think_stop"] for a in first)),
+                          "answer_stops": dict(Counter(a["answer_stop"] for a in first)),
+                          "mean_latency_seconds": sum(x["latency_seconds"] for x in N) / len(N)})
         out[seat] = r
     return out
 
@@ -105,7 +112,13 @@ def report(metrics: dict) -> str:
         if "llm_decisions" in r:
             lines.append(f"  llm: {r['llm_decisions']} decisions, {r['faults']} faults, {r['retries']} retries, "
                          f"{r['budget_hits']} thoughts cut off, {r['mean_think_tokens']:.0f} thinking tokens and "
-                         f"{r['mean_seconds']:.1f}s per decision, longest context {r['max_tokens_in']} tokens")
+                         f"{r['mean_seconds']:.1f}s per decision (batch time shared out over its rows), "
+                         f"longest context {r['max_tokens_in']} tokens")
+            if "origin" in r:
+                o = r["origin"]
+                lines.append(f"  executed choice came from: first attempt {o['first']}, answer-only retry {o['retry']}, "
+                             f"fallback {o['fallback']}; {r['mean_latency_seconds']:.1f}s from request to choice")
+                lines.append(f"  first attempts: thinking ended {r['think_stops']}, answer ended {r['answer_stops']}")
     return "\n".join(lines)
 
 

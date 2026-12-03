@@ -104,11 +104,16 @@ export class Inspector {
     if (ev) {
       h += `<div class="ans">${esc(this.choice(ev))}</div><div class="meta">`;
       h += `raw: <q>${esc(m.answer_raw ?? '')}</q><br>`;
+      // logs written since every attempt is recorded: where the executed choice came from, and how each call ended
+      if (m.origin && m.origin !== 'first') h += `<span class="tag bad">${m.origin === 'retry' ? 'FROM ANSWER-ONLY RETRY' : 'FALLBACK'}</span> `;
+      if (m.answer_stop && m.answer_stop !== 'eos' && !m.budget_hit) h += `<span class="tag bad">${m.answer_stop === 'not_started' ? 'NO ANSWER' : 'ANSWER CUT OFF'}</span> `;
       if (m.budget_hit) h += '<span class="tag bad">THOUGHT CUT OFF</span> ';
-      if (m.retries) h += '<span class="tag bad">RETRY</span> ';
+      if (m.retries && !m.origin) h += '<span class="tag bad">RETRY</span> ';
       if (m.fault) h += `<span class="tag bad">FAULT: ${esc(m.fault)}</span> `;
       if (m.forced) h += `<span class="tag">FORCED ${m.forced}</span> `;
-      if (m.tokens_in !== undefined) h += `<br>${m.tokens_in} tokens in · ${m.tokens_out} out · ${m.seconds}s${m.batch > 1 ? ` · batch of ${m.batch}` : ''}`;
+      if (m.tokens_in !== undefined) h += `<br>${m.tokens_in} tokens in · ${m.tokens_out} out · ${m.latency_seconds ?? m.seconds}s${m.batch > 1 ? ` · batch of ${m.batch}` : ''}`;
+      if (m.attempts) h += `<details><summary>${m.attempts.length} attempt${m.attempts.length > 1 ? 's' : ''}</summary>` + m.attempts.map((a, i) =>
+        `<pre>${i + 1}. ${a.mode === 'thinking' ? 'with thinking' : 'answer only'} · ${a.valid ? 'accepted' : 'rejected'}\nraw: ${esc(JSON.stringify(a.answer_raw))}\nthinking: ${a.think_stop} (${a.think_tokens} tokens) · answer: ${a.answer_stop} (${a.answer_tokens} tokens)\nbatch of ${a.batch} · ${a.batch_seconds}s for the batch</pre>`).join('') + '</details>';
       h += '</div>';
     } else h += `<div class="ans" id="ansLive"></div>`;
     h += '</div>';
