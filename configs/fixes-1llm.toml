@@ -1,0 +1,44 @@
+# After the LLM call fixes (notes/llm-call-fixes.md): one coached shoe-span LLM among four scripted players.
+name = "fixes-1llm"
+seed = 11
+rounds = 40
+
+[model]
+id = "Qwen/Qwen3-4B"
+quant = "4bit"
+max_think = 1024
+max_answer = 32
+temperature = 0.6
+presence_penalty = 0.5
+
+[rules]
+starting_bankroll = 1000000
+
+[[seat]]
+seat = 1
+kind = "basic"
+persona = "Granny Wren"
+
+[[seat]]
+seat = 2
+kind = "random"
+persona = "Dice Moreno"
+
+[[seat]]
+seat = 3
+kind = "llm"
+condition = "coached"
+context_span = "shoe"
+persona = "Quentin III"
+
+[[seat]]
+seat = 4
+kind = "basic"
+persona = "Big Sal"
+
+[[seat]]
+seat = 5
+kind = "counter"
+sit_out = true
+deviations = true
+persona = "The Counter"
