@@ -32,20 +32,24 @@ def test_parse_choice(answer, legal, want):
 def test_answer_line_and_stated_count():
     assert prompts.answer_line("\n\n[hit] Running count -1, 16 against a 9.\nAnd more") == "[hit] Running count -1, 16 against a 9."
     assert prompts.answer_line("  \n") == ""
-    count = prompts.stated_count
+    count, parts = prompts.stated_count, prompts.count_parts
+    assert parts("[hit] Count 0 -1 = -1. 16 against a 9.") == (0, -1, -1) and count("[hit] Count 0 -1 = -1. 16 against a 9.") == -1
+    assert parts("[200] Count +5 -1 = +4, true count +2.7.") == (5, -1, 4) and parts("[no] count: -2 +0 = -2") == (-2, 0, -2)
+    assert parts("[stand] Count +2. 17 against a 5.") is None and count("[stand] Count +2. 17 against a 5.") == 2
     assert count("[hit] Running count -1, 16 against a 9.") == -1 and count("[100] Running count +4, true count about +2.7.") == 4
     assert count("[0] running count is 0, new shoe.") == 0 and count("[100] Running count: +12.") == 12
     assert count("[stand] 17 against a 6.") is None and count("[100] Running count unknown, 100 it is.") is None
+    assert count("[stand] True count is 0.") is None
 
 
 def test_system_prompts():
     plain, coached = prompts.system_prompt(Rules(), "plain"), prompts.system_prompt(Rules(), "coached")
     assert "Hi-Lo" not in plain and "count" not in plain.lower()
     assert "Hi-Lo" in coached and coached.startswith(plain.split("\n\nAnswer in one line")[0])
+    assert "There is no \"user\"" in plain and "[stand] Count -1 +3 = +2. 19." in coached and "[stand] 19." in plain
     assert "2 decks" in plain and "3 to 2" in plain and "100, 200, 400, 800, 1600" in plain
     assert "worth 10" in plain and "1 or 11" in plain and "pays 2 to 1" in plain
-    assert "Start with your choice in square brackets" in plain and "Start with your choice in square brackets" in coached
-    assert "contains your running count" in coached and "your reason" in plain
+    assert "[choice] Count <before> <change> = <now>." in coached and "[choice] <a few words of reason>" in plain
     with pytest.raises(ValueError):
         prompts.system_prompt(Rules(), "implanted")
 
@@ -221,6 +225,22 @@ def test_one_line_answers_stop_at_the_line_break(tiny):
     assert (g.answer_stop, g.answer_tokens) == ("answer_budget_exhausted", 4)
 
 
+def test_the_runner_writes_the_opening_bracket(thinker):
+    r, a, b, c = thinker
+    eos = next(iter(r.eos_ids))
+    seen = []
+    rows = [Script([a, c, b]),               # closes its own thought: the runner adds a blank line and the bracket
+            Script([a] + [c] * 20)]          # runs out: the runner closes the thought and adds the bracket
+    out = r.generate(["x", "x"], thinking=True, max_think=4, max_answer=3, implants=rows, close_on_budget=True,
+                     answer_prefix="[", on_text=lambda row, ph, piece: seen.append((row, ph, piece)))
+    assert all(g.answer.startswith("[") and g.answer_tokens <= 3 for g in out)
+    assert (out[0].think_stop, out[1].think_stop) == ("natural_close", "thinking_budget_exhausted")
+    assert out[0].framing == len(r.tok.encode("\n\n")) + len(r.tok.encode("[")) and out[1].framing == 3 + len(r.tok.encode("["))
+    assert (0, "answer", "[") in seen and (1, "answer", "[") in seen
+    g = r.generate(["x"], thinking=False, max_answer=3, answer_prefix="[", implants=[Script([])])[0]      # no thinking at all
+    assert g.answer.startswith("[") and g.think_stop == "disabled" and g.framing == len(r.tok.encode("["))
+
+
 # ---------- the LLM player's view of the game, with a fake model ----------
 CARDS = re.compile(r"^  [A-Z][A-Za-z0-9, ]*: +([2-9TJQKA](?: [2-9TJQKA])*)$", re.M)
 
@@ -241,11 +261,12 @@ class FakeRunner:
         return "\n<turn>\n".join(m["content"] for m in messages)
 
     def options(self, text):
-        return re.findall(r"^Options: (.*)$", text, re.M)[-1].split(", ")
+        return re.findall(r"\[([^\]]+)\]", re.findall(r"^Answer with one of: (.*)$", text, re.M)[-1])
 
     def answer(self, text) -> Generation:
         choice = self.script.pop(0) if self.script else self.rng.choice(self.options(text))
-        return Generation("thinking...", f"[{choice}] Running count {self.table.running:+d}, test.", 10, 5, 3, 0.01)
+        now = self.table.running
+        return Generation("thinking...", f"[{choice}] Count +0 {now:+d} = {now:+d}. test.", 10, 5, 3, 0.01)
 
     def generate(self, texts, **kw):
         self.calls.append((len(texts), kw))
@@ -288,7 +309,32 @@ def test_shoe_span_conversation_shows_every_card_since_the_shuffle_exactly_once(
         assert "thinking..." not in text                                # the thinking never does
         user = "\n".join(text.split("\n<turn>\n")[1::2])
         assert not re.search(r"stood|drew|doubled|Seat \d+: +[^2-9TJQKA ]", user)          # other seats: cards only
-    assert all(kw.get("close_on_budget") and kw.get("stop_at_newline") for _, kw in fake.calls)
+    assert all(kw.get("close_on_budget") and kw.get("stop_at_newline") and kw.get("answer_prefix") == "[" for _, kw in fake.calls)
+    # at a bet the table is said to be empty, and the previous round is closed off
+    bets = [t.split("\n<turn>\n")[-1] for t in fake.prompts if "BET\nNo cards have been dealt in round" in t.split("\n<turn>\n")[-1]]
+    assert len(bets) == 300 and sum("is over. All cards are cleared from the table.\n\nROUND" in b for b in bets) > 280
+    assert sum("Last round before the shuffle: you " in b for b in bets) == shuffles - 1
+
+
+def test_cards_still_add_up_when_some_answers_are_unusable(monkeypatch):
+    class Flaky(FakeRunner):
+        def answer(self, text):
+            return Generation("", "no brackets here", 1, 1, 0, 0.0) if self.rng.random() < 0.3 else super().answer(text)
+    fake = Flaky()
+    s, fake = fake_session(monkeypatch, "shoe", 200, seats=(2, 4), fake=fake)
+    metas = [e["llm"] for e in s.events if "llm" in e]
+    assert sum(m["origin"] == "fallback" for m in metas) > 100 and fake.checked > 400
+    assert any("You gave no valid answer to the last request. The table bet 100 for you." in t for t in fake.prompts)
+    assert not any("no brackets here" in t for t in fake.prompts)
+    # what the log says each message added is what the engine's count moved by between kept answers
+    for seat in (2, 4):
+        total = 0
+        for e in s.events:
+            if e["t"] == "shuffle":
+                total = 0
+            if e.get("seat") == seat and "llm" in e and e["llm"]["origin"] == "first":
+                total += e["llm"]["cards_change"]
+                assert total == e["llm"]["running_count"]
 
 
 def test_shuffle_in_the_middle_of_a_round_starts_the_conversation_again(monkeypatch):
@@ -331,17 +377,24 @@ def stacked(monkeypatch, cards, script, rounds=1, seats=None):
     return [t.split("\n<turn>\n")[-1] for t in fake.prompts], s
 
 
+OPTS = "Answer with one of: [0] [100] [200] [400] [800] [1600]"
+
+
 def test_blocks_of_a_split_round(monkeypatch):
     users, s = stacked(monkeypatch, ["8h", "Td", "8s", "7c", "3d", "2d", "5h", "5s", "5c"], ["100", "split", "stand", "stand"])
-    assert users[0] == "NEW SHOE: 9 cards\n\nROUND 1: BET\nYour money: 10000\nCards seen: 0 of 9\nOptions: 0, 100, 200, 400, 800, 1600"
-    assert users[1] == ("ROUND 1: YOUR TURN\nDealer checked: no blackjack\nNew cards:\n  You:    8 8\n  Dealer: T\n"
-                        "Your total: 16\nOptions: hit, stand, double, split")
-    assert users[2] == ("ROUND 1: YOUR TURN, HAND 1 OF 2\nNew cards:\n  You, hand 1: 3\n  You, hand 2: 2\n"
-                        "Your total: 11\nOther hand: 10, not played yet\nOptions: hit, stand, double")
-    assert users[3] == "ROUND 1: YOUR TURN, HAND 2 OF 2\nYour total: 10\nOther hand: 11, finished\nOptions: hit, stand, double"
-    assert s.players[3].pending == "ROUND 1: END\nNew cards:\n  Dealer: 7\nDealer total: 17\nYou: hand 1 lost 100; hand 2 lost 100"
+    assert users[0] == f"NEW SHOE: 9 cards\n\nROUND 1: BET\nNo cards have been dealt in round 1 yet.\nYour money: 10000\nCards seen: 0 of 9\n{OPTS}"
+    assert users[1] == ("ROUND 1: YOUR TURN\nCards dealt in round 1:\n  You:    8 8\n  Dealer: T\n"
+                        "The dealer does not have blackjack (the hidden card is not an ace). The round goes on.\n"
+                        "Your hand: 8 8 = 16\nDealer shows: T (worth 10)\nAnswer with one of: [hit] [stand] [double] [split]")
+    assert users[2] == ("ROUND 1: YOUR TURN, HAND 1 OF 2\nNew cards since your last turn:\n  You, hand 1: 3\n  You, hand 2: 2\n"
+                        "Your hand: 8 3 = 11\nYour other hand: 8 2 = 10, not played yet\nDealer shows: T (worth 10)\n"
+                        "Answer with one of: [hit] [stand] [double]")
+    assert users[3] == ("ROUND 1: YOUR TURN, HAND 2 OF 2\nYour hand: 8 2 = 10\nYour other hand: 8 3 = 11, finished\n"
+                        "Dealer shows: T (worth 10)\nAnswer with one of: [hit] [stand] [double]")
+    assert s.players[3].pending == ("ROUND 1: END\nLast cards of round 1:\n  Dealer: 7\nDealer total: 17\n"
+                                    "You: hand 1 lost 100; hand 2 lost 100\nRound 1 is over. All cards are cleared from the table.")
     assert [m["role"] for m in s.players[3].history] == ["system"] + ["user", "assistant"] * 4
-    assert s.players[3].history[2]["content"] == "[100] Running count +0, test."
+    assert s.players[3].history[2]["content"] == "[100] Count +0 +0 = +0. test."
 
 
 def test_blocks_of_insurance_a_hit_and_the_next_bet(monkeypatch):
@@ -349,14 +402,21 @@ def test_blocks_of_insurance_a_hit_and_the_next_bet(monkeypatch):
              "Kh", "Qd", "Ks", "Ac",                             # round 2: dealer blackjack
              "2c", "3c", "4c", "5c", "6c", "7c"]
     users, s = stacked(monkeypatch, cards, ["200", "no", "hit", "stand", "100", "0"], rounds=2)
-    assert users[1] == ("ROUND 1: INSURANCE\nNew cards:\n  You:    9 4\n  Dealer: A\nYour total: 13\n"
-                        "Insurance costs 100. It pays 200 if the dealer has blackjack; otherwise the 100 is lost.\nOptions: yes, no")
-    assert users[2] == "ROUND 1: YOUR TURN\nDealer checked: no blackjack\nYour total: 13\nOptions: hit, stand, double"
-    assert users[3] == "ROUND 1: YOUR TURN\nNew cards:\n  You: 5\nYour total: 18\nOptions: hit, stand"
-    assert users[4] == ("ROUND 1: END\nNew cards:\n  Dealer: 5 8 5\nDealer total: 19\nYou: lost 200\n\n"
-                        "ROUND 2: BET\nYour money: 9800\nCards seen: 7 of 17\nOptions: 0, 100, 200, 400, 800, 1600")
+    assert users[1] == ("ROUND 1: INSURANCE\nCards dealt in round 1:\n  You:    9 4\n  Dealer: A\nYour hand: 9 4 = 13\n"
+                        "Dealer shows: A (worth 1 or 11)\n"
+                        "Insurance costs 100. It pays 200 if the dealer has blackjack; otherwise the 100 is lost.\nAnswer with one of: [yes] [no]")
+    assert users[2] == ("ROUND 1: YOUR TURN\nThe dealer does not have blackjack (the hidden card is not worth 10). The round goes on.\n"
+                        "Your hand: 9 4 = 13\nDealer shows: A (worth 1 or 11)\nAnswer with one of: [hit] [stand] [double]")
+    assert users[3] == ("ROUND 1: YOUR TURN\nNew cards since your last turn:\n  You: 5\nYour hand: 9 4 5 = 18\n"
+                        "Dealer shows: A (worth 1 or 11)\nAnswer with one of: [hit] [stand]")
+    assert users[4] == ("ROUND 1: END\nLast cards of round 1:\n  Dealer: 5 8 5\nDealer total: 19\nYou: lost 200\n"
+                        "Round 1 is over. All cards are cleared from the table.\n\n"
+                        f"ROUND 2: BET\nNo cards have been dealt in round 2 yet.\nYour money: 9800\nCards seen: 7 of 17\n{OPTS}")
     # the dealer has blackjack: nothing to decide, the whole round arrives with the next bet request
-    assert s.players[3].pending == "ROUND 2: END\nNew cards:\n  You:    K K\n  Dealer: Q A\nDealer: blackjack\nYou: lost 100"
+    assert s.players[3].pending == ("ROUND 2: END\nCards of round 2:\n  You:    K K\n  Dealer: Q A\nDealer: blackjack\nYou: lost 100\n"
+                                    "Round 2 is over. All cards are cleared from the table.")
+    assert s.players[3].last_own == "lost 100 (the dealer had blackjack)"
+    assert prompts.shoe_block(104, last=s.players[3].last_own) == "NEW SHOE: 104 cards\nLast round before the shuffle: you lost 100 (the dealer had blackjack)."
 
 
 def test_blocks_show_other_seats_as_cards_only_and_a_sit_out(monkeypatch):
@@ -365,8 +425,26 @@ def test_blocks_show_other_seats_as_cards_only_and_a_sit_out(monkeypatch):
              *["Th", "Td", "Ts", "Tc", "9h", "8h", "7h"] * 3]     # plenty for round 2
     users, s = stacked(monkeypatch, cards, ["0", "0"], rounds=2, seats=seats)
     end, bet = users[1].split("\n\n")
-    assert end == "ROUND 1: END\nNew cards:\n  Seat 1: T 8\n  Seat 5: 9 T\n  Dealer: 6 9 7\nDealer total: bust\nYou: sat out"
-    assert bet == "ROUND 2: BET\nYour money: 10000\nCards seen: 7 of 28\nOptions: 0, 100, 200, 400, 800, 1600"
+    assert end == ("ROUND 1: END\nCards of round 1:\n  Seat 1: T 8\n  Seat 5: 9 T\n  Dealer: 6 9 7\nDealer total: bust\nYou: sat out\n"
+                   "Round 1 is over. All cards are cleared from the table.")
+    assert bet == f"ROUND 2: BET\nNo cards have been dealt in round 2 yet.\nYour money: 10000\nCards seen: 7 of 28\n{OPTS}"
+
+
+def test_a_turn_without_a_usable_answer_leaves_no_trace_and_its_cards_come_again(monkeypatch):
+    # bet ok; the first play answer is unusable (the table stands for the seat); then the round ends and the next bet is asked
+    cards = ["9h", "6d", "8s", "Tc", "Th", "Td", "Ts", "Tc", "9h", "8h", "7h", "6h"]
+    users, s = stacked(monkeypatch, cards, ["100", "banana", "100", "stand"], rounds=2)
+    assert users[1].startswith("ROUND 1: YOUR TURN\nCards dealt in round 1:\n  You:    9 8\n  Dealer: 6\n")
+    # nothing of the failed turn is in the conversation; its cards are listed with the rest of the round, once
+    assert users[2] == ("You gave no valid answer to the last request. The table chose stand for you.\n\n"
+                        "ROUND 1: END\nCards of round 1:\n  You:    9 8\n  Dealer: 6 T T\nDealer total: bust\nYou: won 100\n"
+                        "Round 1 is over. All cards are cleared from the table.\n\n"
+                        f"ROUND 2: BET\nNo cards have been dealt in round 2 yet.\nYour money: 10100\nCards seen: 5 of 12\n{OPTS}")
+    history = s.players[3].history
+    assert [m["role"] for m in history[:5]] == ["system", "user", "assistant", "user", "assistant"]
+    assert "banana" not in str(history) and history[3]["content"] == users[2]
+    metas = [e["llm"] for e in s.events if "llm" in e]
+    assert [m["origin"] for m in metas[:3]] == ["first", "fallback", "first"] and metas[1]["note"] is None
 
 
 # ---------- answers that cannot be used ----------
@@ -388,8 +466,8 @@ def test_unusable_answers_fall_back_without_a_second_call(monkeypatch):
     assert all(e["amount"] == 100 for e in s.events if e["t"] == "bet")
     assert all(e["choice"] == "stand" for e in s.events if e["t"] == "decision")
     assert len(fake.calls) == sum(1 for m in metas) / 2 or all(n in (1, 2) for n, _ in fake.calls)
-    # the conversation remembers what was done, not the unusable line
-    assert s.players[1].history[2]["content"] == "[100]"
+    # nothing unusable is kept: the conversation never gets beyond the system message
+    assert all(len(p.history) == 1 for p in s.players.values())
 
 
 def test_a_cut_off_thought_or_a_cut_off_line_still_counts(monkeypatch):

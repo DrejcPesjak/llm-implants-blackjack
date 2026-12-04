@@ -239,6 +239,28 @@ def report(run: Run, plots: list[str]) -> str:
             L += [f"Exactly right when the thought finished: {pct(sum(d['llm']['stated_count'] == d['llm']['running_count'] for d in fin_c), len(fin_c))}; "
                   f"when it was cut off: {pct(sum(d['llm']['stated_count'] == d['llm']['running_count'] for d in cut_c), len(cut_c))}.", ""]
 
+        P = [d["llm"] for d in ds if d["llm"].get("stated_before") is not None and d["llm"].get("cards_change") is not None]
+        if P:
+            ok = lambda f: pct(sum(1 for m in P if f(m)), len(P))
+            L += ["**The three parts of \"Count <before> <change> = <now>\"**", "",
+                  f"- lines in that form: {pct(len(P), len(ds))}",
+                  f"- <before> is the count of its own previous answer: {ok(lambda m: m['stated_before'] == m['prev_stated'])}",
+                  f"- <change> is right for the cards the message listed: {ok(lambda m: m['stated_change'] == m['cards_change'])}",
+                  f"- the addition is right: {ok(lambda m: m['stated_before'] + m['stated_change'] == m['stated_count'])}",
+                  f"- <now> is the real running count: {ok(lambda m: m['stated_count'] == m['running_count'])}", ""]
+
+        other = {"bet": ("hit", "stand", "double", "split", "yes", "no"), "play": ("yes", "no"), "insurance": ("hit", "stand", "double", "split")}
+        wrong = []
+        for d in ds:
+            b = re.search(r"\[([^\[\]]*)\]", str(d["llm"].get("answer_raw", "")))
+            inside = b.group(1).strip().lower() if b else ""
+            if inside in other[d["kind"]] or (d["kind"] != "bet" and inside.isdigit()):
+                wrong.append(d)
+        said_user = sum("the user" in (d["llm"].get("thinking") or "").lower() for d in ds)
+        L += [f"- Answers to the wrong kind of request (a bet for a play, a play for a bet): {pct(len(wrong), len(ds))}"
+              + (" (rounds " + ", ".join(str(d["round"]) for d in wrong[:8]) + ")" if wrong else ""),
+              f"- Thoughts that talk about \"the user\" instead of thinking as the player: {pct(said_user, len(ds))}", ""]
+
         bets = [d for d in ds if d["kind"] == "bet" and d["llm"]["cards_listed"] is not None]
         if bets:
             L += ["**Bets: did the thought finish, by how many cards had been seen in the shoe**", ""]

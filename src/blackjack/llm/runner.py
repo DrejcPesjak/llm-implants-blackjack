@@ -133,7 +133,8 @@ class Runner:
 
     @torch.no_grad()
     def _generate(self, texts: list[str], *, thinking=True, max_think=512, max_answer=32,
-                  implants=None, on_text=None, close_on_budget=False, stop_at_newline=False) -> list[Generation]:
+                  implants=None, on_text=None, close_on_budget=False, stop_at_newline=False,
+                  answer_prefix=None) -> list[Generation]:
         """
         texts: fully formatted prompts, one per row.
         implants: optional list (one per row, None allowed) of objects following implant.Implant.
@@ -141,6 +142,9 @@ class Runner:
         close_on_budget: what happens to a thought that reaches max_think. False (default): the row stops there,
             without an answer, and the caller decides what to do. True (the behaviour of the first runs): the
             runner inserts the closing marker and the model answers out of the interrupted thought.
+        answer_prefix: text the runner itself writes as the start of every answer (the opening bracket of the
+            choice), right after the thinking is closed. It is framing: it counts towards no budget, and the model
+            is free in what it writes after it. The returned answer includes it.
         stop_at_newline: the answer is one line: a row is finished at the first line break after it has written
             something (answer_stop "newline").
         """
@@ -155,11 +159,17 @@ class Runner:
 
         can_think = thinking and self.think_close is not None
         phase = ["thinking" if can_think else "answer"] * B
+        prefix_ids = tok.encode(answer_prefix, add_special_tokens=False) if answer_prefix else []
+        gap_ids = tok.encode("\n\n", add_special_tokens=False) if answer_prefix else []     # between </think> and the answer
+        prefixed = [False] * B
         done = [False] * B
         think_ids = [[] for _ in range(B)]
         ans_ids = [[] for _ in range(B)]
         gen_ids = [[] for _ in range(B)]
-        queue = [[] for _ in range(B)]            # framing tokens the runner inserts to close a thought
+        queue = [[] for _ in range(B)]            # framing tokens the runner inserts (closing a thought, opening the answer)
+        if prefix_ids and not can_think:
+            queue = [list(prefix_ids) for _ in range(B)]
+            prefixed = [True] * B
         n_think, n_forced, n_framing = [0] * B, [0] * B, [0] * B
         budget_hit = [False] * B
         think_stop = ["" if can_think else "disabled"] * B
@@ -208,10 +218,12 @@ class Runner:
                         nxt[b] = forced
                     t = int(nxt[b])
                     gen_ids[b].append(t)
-                    if framed:                           # the runner's own closing marker: neither thought nor answer
+                    if framed:                           # the runner's own tokens: neither thought nor answer
                         n_framing[b] += 1
                         if t == self.think_close:
                             phase[b] = "answer"
+                        if not queue[b] and prefixed[b] and on_text:
+                            on_text(b, "answer", answer_prefix)
                         continue
                     if t in self.eos_ids:
                         done[b] = True
@@ -227,6 +239,8 @@ class Runner:
                         elif t == self.think_close:
                             phase[b] = "answer"
                             think_stop[b] = "natural_close"
+                            if prefix_ids:
+                                queue[b], prefixed[b] = gap_ids + prefix_ids, True
                             continue
                         elif t != self.think_open:
                             think_ids[b].append(t)
@@ -239,7 +253,8 @@ class Runner:
                                 budget_hit[b] = True
                                 think_stop[b] = "thinking_budget_exhausted"
                                 if close_on_budget:
-                                    queue[b] = list(self.close_ids)
+                                    queue[b] = list(self.close_ids) + prefix_ids
+                                    prefixed[b] = bool(prefix_ids)
                                 else:
                                     done[b] = True
                             continue
@@ -271,7 +286,7 @@ class Runner:
                 h.remove()
 
         dt = time.time() - t0
-        answers = [tok.decode(ans_ids[b], skip_special_tokens=True) for b in range(B)]
+        answers = [(answer_prefix if prefixed[b] else "") + tok.decode(ans_ids[b], skip_special_tokens=True) for b in range(B)]
         return [Generation(thinking=tok.decode(think_ids[b], skip_special_tokens=True).strip(),
                            answer=answers[b].strip(), answer_exact=answers[b],
                            tokens_in=n_in[b], tokens_out=len(gen_ids[b]), think_tokens=n_think[b],

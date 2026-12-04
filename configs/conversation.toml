@@ -1,6 +1,6 @@
 # Conversational prompts (one block per message, one-line answers kept as the player's notes):
 # a plain and a coached shoe-span LLM (batched) among three scripted players.
-name = "conversation"
+name = "conversation-fixes"
 seed = 11
 rounds = 20
 

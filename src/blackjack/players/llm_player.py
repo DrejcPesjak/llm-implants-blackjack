@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import time
 
+from ..cards import HILO
 from ..llm import prompts
 from ..llm.runner import get_runner
 from .base import Player, min_bet_choice
@@ -15,9 +16,10 @@ FALLBACK = {"play": "stand", "insurance": "no"}
 class LLMGroup:
     """All LLM seats of one table. Requests that arrive together become one batch."""
 
-    def __init__(self, runner, max_think=512, max_answer=40):
+    def __init__(self, runner, max_think=512, max_answer=40, open_bracket=True):
         self.runner = runner
         self.max_think, self.max_answer = max_think, max_answer
+        self.open_bracket = open_bracket     # the runner writes the "[" that every answer starts with
         self.players: dict[int, "LLMPlayer"] = {}
         self.sink = None      # callable(event) for live, unlogged events (streamed thinking)
 
@@ -47,7 +49,8 @@ class LLMGroup:
                 out = r.generate([texts[k] for k in rows], thinking=flag, max_think=self.max_think,
                                  max_answer=self.max_answer, implants=[ps[k].implant for k in rows],
                                  on_text=(lambda row, ph, piece, rows=rows: stream(rows[row], ph, piece)) if stream else None,
-                                 close_on_budget=True, stop_at_newline=True)
+                                 close_on_budget=True, stop_at_newline=True,
+                                 answer_prefix="[" if self.open_bracket else None)
                 for k, g in zip(rows, out):
                     gens[k], sizes[k] = g, len(rows)
 
@@ -59,16 +62,20 @@ class LLMGroup:
             origin = "first" if choice is not None else "fallback"      # there is no second call
             if choice is None:
                 choice = min_bet_choice(q.legal) if q.kind == "bet" else FALLBACK[q.kind]
-                kept = f"[{choice}]"                 # what the conversation remembers when the model's line was unusable
+                kept = None                          # an unusable line leaves no trace in the conversation
             else:
                 kept = line
+            parts = prompts.count_parts(line) or (None, None, None)
             raw = g.answer if g.answer_exact is None else g.answer_exact
             p.last_meta = {
                 "kind": q.kind, "condition": p.condition, "context_span": p.context_span,
                 "prompt": texts[k], "thinking": g.thinking, "answer_raw": raw,
                 "parsed": choice,                          # the choice that is executed
                 "note": kept,                              # the line kept in the conversation
-                "stated_count": prompts.stated_count(line),            # the running count the model wrote, if any
+                # the count the model wrote ("Count <before> <change> = <now>"), next to what it should have been
+                "stated_count": prompts.stated_count(line), "stated_before": parts[0], "stated_change": parts[1],
+                "prev_stated": p.last_count,               # the count in its previous kept answer (0 after a shuffle)
+                "cards_change": p.change,                  # Hi-Lo sum of the cards this message listed
                 "running_count": p.table.running, "cards_seen": p.table.seen,      # ground truth at this moment
                 "origin": origin,                          # first | fallback
                 "fault": "unparseable" if origin == "fallback" else None,
@@ -84,7 +91,10 @@ class LLMGroup:
                               "think_tokens": g.think_tokens, "answer_tokens": g.answer_tokens,
                               "batch": sizes[k], "batch_seconds": round(g.seconds, 3)}],
                 "implant": p.implant.snapshot() if p.implant is not None else None}
-            p.commit(u, kept)
+            if kept is None:
+                p.skip(prompts.no_answer_note(q.kind, choice))
+            else:
+                p.commit(u, kept)
             choices.append(choice)
         return choices
 
@@ -116,13 +126,19 @@ class LLMPlayer(Player):
         self.seen = 0                     # cards seen since the shuffle
         self.shoe_size = None
         self.peeked = False               # the dealer has checked for blackjack and the player has not been told yet
+        self.listed = False               # this round's cards have been listed to the player before
+        self.mid_shuffled = False         # the shoe was shuffled inside this round
+        self.change = 0                   # Hi-Lo sum of the cards seen since the last answer that was kept
+        self.last_count = 0               # the count in the player's last kept answer (logging only)
+        self.last_own = None              # how the last round ended for this seat, for the first message of a new shoe
         self.last_result = ""
 
     def attach(self, table):
         self.table = table
         if getattr(table, "llm_group", None) is None:
             cfg = self.model_cfg
-            table.llm_group = LLMGroup(get_runner(cfg), cfg.get("max_think", 512), cfg.get("max_answer", 40))
+            table.llm_group = LLMGroup(get_runner(cfg), cfg.get("max_think", 512), cfg.get("max_answer", 40),
+                                       cfg.get("open_bracket", True))
         self.group = table.llm_group
         self.group.players[self.seat] = self
         self.system = prompts.system_prompt(table.rules, self.condition)
@@ -136,6 +152,15 @@ class LLMPlayer(Player):
     def new_cards(self) -> list:
         return [self.new[k] for k in sorted(self.new)]
 
+    def heading(self, end=False) -> str:
+        """What the card list of the next block is called: it says which cards these are."""
+        rnd = self.table.round
+        if self.mid_shuffled:
+            return "Cards dealt since the shuffle:"
+        if end:
+            return f"Last cards of round {rnd}:" if self.listed else f"Cards of round {rnd}:"
+        return "New cards since your last turn:" if self.listed else f"Cards dealt in round {rnd}:"
+
     def user_text(self, req) -> str:
         t = self.table
         if req.kind == "bet":
@@ -143,17 +168,25 @@ class LLMPlayer(Player):
             body = prompts.bet_block(t.round, t.seats[self.seat].bankroll, req.legal,
                                      self.seen if shoe else None, self.shoe_size)
         elif req.kind == "insurance":
-            body = prompts.insurance_block(t, self.seat, req, self.new_cards())
+            body = prompts.insurance_block(t, self.seat, req, self.new_cards(), self.heading())
         else:
-            body = prompts.play_block(t, self.seat, req, self.new_cards(), self.peeked)
+            body = prompts.play_block(t, self.seat, req, self.new_cards(), self.peeked, self.heading())
         return (self.pending + "\n\n" + body) if self.pending else body
 
     def commit(self, user: str, line: str):
         """Keep the exchange: what was shown and the one-line answer, never the thinking."""
         self.history += [{"role": "user", "content": user}, {"role": "assistant", "content": line}]
-        self.pending = ""
-        self.new = {}
-        self.peeked = False
+        self.listed = self.listed or bool(self.new)
+        self.mid_shuffled = self.mid_shuffled and not self.new
+        self.pending, self.new, self.change, self.peeked = "", {}, 0, False
+        count = prompts.stated_count(line)
+        if count is not None:
+            self.last_count = count
+
+    def skip(self, note: str):
+        """The answer was unusable: the exchange is not kept. Everything it showed is shown again with the next
+        request (cards that are not in the conversation have not been listed yet), with a line on what the table did."""
+        self.pending = (self.pending + "\n\n" + note) if self.pending else note
 
     # ---------- following the table ----------
     def _see(self, to, hand, cards):
@@ -169,6 +202,7 @@ class LLMPlayer(Player):
             key, label = (to, 0), f"Seat {to}"
         self.new.setdefault(key, (label, []))[1].extend(c[0] for c in cards)
         self.seen += len(cards)
+        self.change += sum(HILO[c[0]] for c in cards)
 
     def on_event(self, ev: dict):
         t = ev["t"]
@@ -176,17 +210,18 @@ class LLMPlayer(Player):
             # the count starts again, and so does the conversation
             mid = bool(ev.get("mid_round"))
             self._reset()
-            self.new, self.seen = {}, 0
+            self.new, self.seen, self.change, self.last_count = {}, 0, 0, 0
+            self.mid_shuffled, self.listed = mid, False
             self.shoe_size = ev.get("shoe_size", self.shoe_size)
-            self.pending = prompts.shoe_block(self.shoe_size, ev["round"] if mid else None)
+            self.pending = prompts.shoe_block(self.shoe_size, ev["round"] if mid else None, self.last_own)
             if self.implant is not None and not mid:
                 self.implant.reset("shoe")
         elif t == "round_start":
             self._burned = None
-            self.peeked = False
+            self.peeked = self.listed = self.mid_shuffled = False
             if self.context_span == "round":
                 self._reset()
-                self.pending, self.new = "", {}
+                self.pending, self.new, self.change, self.last_count = "", {}, 0, 0
             if self.implant is not None:
                 self.implant.reset("round")
         elif t == "deal":
@@ -200,7 +235,10 @@ class LLMPlayer(Player):
         elif t == "peek":
             self.peeked = not ev.get("dealer_blackjack")
         elif t == "round_end":
-            text = prompts.end_block(self.table, self.seat, self.new_cards())
+            text = prompts.end_block(self.table, self.seat, self.new_cards(), self.heading(end=True))
             self.pending = (self.pending + "\n\n" + text) if self.pending else text
             self.new = {}
+            hands, insurance = prompts.own_result(self.table, self.seat)
+            self.last_own = (hands + (f", insurance {insurance}" if insurance else "")
+                             + (" (the dealer had blackjack)" if prompts.dealer_blackjack(self.table) else ""))
             self.last_result = prompts.result_text(self.table, self.seat, getattr(self, "_burned", None))

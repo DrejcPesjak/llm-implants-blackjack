@@ -14,6 +14,7 @@ max_think = 512              # thinking tokens per decision; at the limit the th
 max_answer = 40              # answer tokens for the one-line answer; the choice comes first, so a cut line still has it
 temperature = 0.6            # sampling: also top_k (20), top_p (0.95)
 presence_penalty = 0.5       # held against tokens already used in the current thought, so it does not loop; 0 = off
+open_bracket = true          # the runner writes the "[" every answer starts with; false = the model writes it
 
 # House rules. These defaults came out of the rules sweep (runs/sweep/results.md):
 # a perfect counter makes about +2.7% here, flat basic strategy about -0.5%.
